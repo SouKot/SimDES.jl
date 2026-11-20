@@ -49,6 +49,7 @@ struct SubModelDependencyGraph
     incoming     :: Vector{Vector{SubModelDependency}}
     edge_lookup  :: Dict{Tuple{Int, Int}, SubModelDependency}
     strict_check :: Bool
+    eff_buf      :: Vector{Int64}
 end
 
 function SubModelDependencyGraph(n_submodels::Int; strict_check::Bool = true)
@@ -59,6 +60,7 @@ function SubModelDependencyGraph(n_submodels::Int; strict_check::Bool = true)
         [SubModelDependency[] for _ in 1:n_submodels],
         Dict{Tuple{Int, Int}, SubModelDependency}(),
         strict_check,
+        Vector{Int64}(undef, n_submodels),
     )
 end
 
@@ -159,7 +161,9 @@ function propagate_promises!(
     local_next_ps::Vector{Int64},
 )
     K = graph.n_submodels
-    eff = copy(local_next_ps)
+    eff = graph.eff_buf
+    copyto!(eff, local_next_ps)
+    isempty(graph.edge_lookup) && return eff
     for _ in 1:K
         changed = false
         for sm in 1:K

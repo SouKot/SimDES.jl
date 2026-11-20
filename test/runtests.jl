@@ -1088,5 +1088,9 @@ include("test_flat_fel_and_eventkey.jl")
 # ── Phase 2 Conservative PDES Core Tests (SubModel, Promise, SyncEvent, Engine) ──
 include("test_pdes_engine.jl")
 
+# Optional InControl ERS bindings (skipped when libers-engine.so is absent or HERMES_SKIP_ERS=1)
+include("test_ers_bindings.jl")
+include("test_ers_engine.jl")
+
 # ── Optional Extension Tests ──────────────────────────────────────────────────
 include("test_makie_ext.jl")

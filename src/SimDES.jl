@@ -38,13 +38,18 @@ include("pdes/dependency_graph.jl")
 include("pdes/sync_event.jl")
 include("pdes/engine.jl")
 
+# Optional InControl ERS engine bindings (SimDES.ERS). Loads nothing until
+# SimDES.ERS.initialize!() is called, so SimDES works without the ERS library.
+include("ers/ers_bindings.jl")
+include("ers/ers_engine.jl")
+
 # ── Exports ───────────────────────────────────────────────────────────────────
 
 # FEL
 # cancel!(fel, id::UInt64) — FEL-local, no lock; extended onto SimCore.cancel! via
 # 'import SimCore: cancel!' above. Same function object → no dual-export ambiguity.
 export FutureEventList, FlatBinaryMinHeap, HeapNode,
-       schedule!, schedule_key!, safe_dequeue!, safe_dequeue_node!,
+       schedule!, schedule_packed!, schedule_key!, safe_dequeue!, safe_dequeue_node!,
        peek_time, peek_key, cancel!
 
 # Zone configuration
@@ -72,7 +77,7 @@ export ArrivalProcess, NoArrival, PoissonArrival, NHPPArrival
 export FailureModel, NoFailure, BernoulliFailure
 
 # Dispatch (generic — users can extend with their own methods)
-export dispatch!, apply_hook_commands!
+export dispatch!, dispatch_packed!, apply_hook_commands!
 
 # Warmup detector
 export WelchDetector, update!, warmup_complete
@@ -97,6 +102,9 @@ export safe_horizon_ps, min_positive_promise_ps
 export CrossSubModelSyncEvent, on_sender_side!, on_target_side!
 export LockFreeMPSCQueue, push_sync_event!, drain_sync_events!
 export AbstractDESEngine, SerialDESEngine, SubModelPartition, ConservativePDESEngine
+export PDESWorkerSlot, PersistentPDESWorkerPool, get_pdes_worker_pool
+export ErsDESEngine, ErsJob, sync_ers_to_world!, set_ers_routing_override!, reroute_ers_avoid_zones!
+export ers_submodel_telemetry, ers_promise_telemetry
 export set_wire_delay!, get_wire_delay, step_des_engine_until!, sync_submodel_worlds_to_master!, consolidate_to_serial_fel!
 
 # ── Visualization extension hooks (implemented in SimDESMakieExt) ─────────────

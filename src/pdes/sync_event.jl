@@ -26,19 +26,29 @@ When an entity or signal crosses from `SubModel` `A` (`sender_world`) to `SubMod
 @inline _event_entity_id(e::UnloadingStart)::UInt64      = e.item_id
 @inline _event_entity_id(e::UnloadingComplete)::UInt64   = e.item_id
 
+@inline function _event_entity_id(pe::PackedEvent)::UInt64
+    k = pe.kind
+    (k === EV_ENTITY_ARRIVAL || k === EV_PROCESS_COMPLETE || k === EV_TRANSFER_OUT ||
+     k === EV_LOADING_START || k === EV_LOADING_COMPLETE ||
+     k === EV_UNLOADING_START || k === EV_UNLOADING_COMPLETE) && return pe.entity_id
+    return UInt64(0)
+end
+
 @inline function _event_target_zone(ev::SimEvent)::Int
     ev isa TransferOut && return ev.dest_zone
     return Int(default_event_zone(ev))
 end
+@inline _event_target_zone(pe::PackedEvent)::Int = Int(pe.zone_id)
 
 """
     CrossSubModelSyncEvent
 
 Immutable cross-SubModel handoff packet transferred via `LockFreeMPSCQueue`.
+Stores `packed::PackedEvent` inline; `.inner` unpacks on demand for backward compatibility.
 """
 struct CrossSubModelSyncEvent
     key              :: EventKey
-    inner            :: SimEvent
+    packed           :: PackedEvent
     t                :: Float64
     source_sm        :: Int
     target_sm        :: Int
@@ -53,6 +63,17 @@ struct CrossSubModelSyncEvent
     reserved_pending :: Bool
 end
 
+@inline function Base.getproperty(ev::CrossSubModelSyncEvent, s::Symbol)
+    s === :inner && return unpack_event(getfield(ev, :packed))
+    return getfield(ev, s)
+end
+
+Base.propertynames(::CrossSubModelSyncEvent) = (
+    :key, :packed, :t, :source_sm, :target_sm, :target_zone, :entity_id,
+    :has_entry_time, :entry_time, :des_agent, :attributes, :visuals,
+    :route_override, :reserved_pending, :inner,
+)
+
 """
     on_sender_side!(sender_world, source_sm, target_sm, key, ev, t) -> CrossSubModelSyncEvent
 
@@ -65,11 +86,11 @@ function on_sender_side!(
     source_sm::Int,
     target_sm::Int,
     key::EventKey,
-    ev::SimEvent,
+    pe::PackedEvent,
     t::Float64,
 )::CrossSubModelSyncEvent
-    target_zone = _event_target_zone(ev)
-    uid = _event_entity_id(ev)
+    target_zone = _event_target_zone(pe)
+    uid = _event_entity_id(pe)
 
     has_entry = false
     entry_t = t
@@ -80,12 +101,14 @@ function on_sender_side!(
     reserved = false
 
     if uid > UInt64(0)
-        if haskey(sender_world.entry_times, uid)
+        entry_val = pop!(sender_world.entry_times, uid, NaN)
+        if !isnan(entry_val)
             has_entry = true
-            entry_t = pop!(sender_world.entry_times, uid)
+            entry_t = entry_val
         end
-        if haskey(sender_world.des_agents, uid)
-            ag = pop!(sender_world.des_agents, uid)
+        ag_val = pop!(sender_world.des_agents, uid, nothing)
+        if ag_val !== nothing
+            ag = ag_val
         end
         if !isempty(sender_world.entity_attributes) && haskey(sender_world.entity_attributes, uid)
             attrs = copy(pop!(sender_world.entity_attributes, uid))
@@ -101,17 +124,23 @@ function on_sender_side!(
         end
     end
 
-    if target_zone > 0 && !isempty(sender_world.zone_attributes)
-        pending = SimCore.get_zone_attribute(sender_world, target_zone, "_pending_arrivals", nothing)
-        if pending !== nothing && uid in pending
-            delete!(pending, uid)
+    if target_zone > 0
+        tz_state = get_zone_or_nothing(sender_world, target_zone)
+        if tz_state !== nothing && !isempty(tz_state.pending_arrivals) && (uid in tz_state.pending_arrivals)
+            delete!(tz_state.pending_arrivals, uid)
             reserved = true
+        elseif !isempty(sender_world.zone_attributes)
+            pending = SimCore.get_zone_attribute(sender_world, target_zone, "_pending_arrivals", nothing)
+            if pending !== nothing && uid in pending
+                delete!(pending, uid)
+                reserved = true
+            end
         end
     end
 
     return CrossSubModelSyncEvent(
         key,
-        ev,
+        pe,
         t,
         source_sm,
         target_sm,
@@ -127,12 +156,23 @@ function on_sender_side!(
     )
 end
 
+@inline function on_sender_side!(
+    sender_world::SimWorld,
+    source_sm::Int,
+    target_sm::Int,
+    key::EventKey,
+    ev::SimEvent,
+    t::Float64,
+)::CrossSubModelSyncEvent
+    return on_sender_side!(sender_world, source_sm, target_sm, key, pack_event(ev), t)
+end
+
 """
     on_target_side!(sync_ev, target_world, target_fel) -> UInt64
 
 Phase 2 of cross-SubModel event transfer (executed by the receiving `SubModel` when
 draining its inbox): restores the migrating entity's state into `target_world` and
-enqueues `sync_ev.inner` into `target_fel` with its exact `EventKey`.
+enqueues `sync_ev.packed` into `target_fel` with its exact `EventKey`.
 """
 function on_target_side!(
     sync_ev::CrossSubModelSyncEvent,
@@ -159,15 +199,20 @@ function on_target_side!(
     end
 
     if sync_ev.reserved_pending && sync_ev.target_zone > 0
-        pending = SimCore.get_zone_attribute(target_world, sync_ev.target_zone, "_pending_arrivals", nothing)
-        if pending === nothing
-            pending = Set{UInt64}()
-            SimCore.set_zone_attribute!(target_world, sync_ev.target_zone, "_pending_arrivals", pending)
+        tz_state = get_zone_or_nothing(target_world, sync_ev.target_zone)
+        if tz_state !== nothing
+            push!(tz_state.pending_arrivals, uid)
+        else
+            pending = SimCore.get_zone_attribute(target_world, sync_ev.target_zone, "_pending_arrivals", nothing)
+            if pending === nothing
+                pending = Set{UInt64}()
+                SimCore.set_zone_attribute!(target_world, sync_ev.target_zone, "_pending_arrivals", pending)
+            end
+            push!(pending, uid)
         end
-        push!(pending, uid)
     end
 
-    return schedule_key!(target_fel, sync_ev.inner, sync_ev.key, sync_ev.t)
+    return schedule_key!(target_fel, sync_ev.packed, sync_ev.key, sync_ev.t)
 end
 
 """

@@ -123,38 +123,35 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                    pipeline::Union{Nothing,StatsPipeline}=nothing,
                    sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
     zone = get_zone(world, e.zone_id)
-    cfg  = configs[e.zone_id]
-    pending = SimCore.get_zone_attribute(world, e.zone_id, "_pending_arrivals", nothing)
-    reserved = pending !== nothing && e.entity_id in pending
+    cfg  = _get_zone_cfg(world, zone, configs, e.zone_id)
+    pending = zone.pending_arrivals
+    reserved = !isempty(pending) && (e.entity_id in pending)
     reserved && delete!(pending, e.entity_id)
-    pending_count = pending === nothing ? 0 : length(pending)
+    pending_count = length(pending)
 
     # ── Time-average stats for interval since last event
     _update_time_averages!(world, zone, e.zone_id, t; pipeline=pipeline)
 
     # ── Conveyor inlet: products are never placed on top of one another and never dropped;
     #    an arrival that cannot enter waits with its feeder, and a source stays stalled meanwhile.
-    if _is_conveyor_zone(world, e.zone_id, cfg)
-        inlet_wait = _inlet_clear_delay(world, e.zone_id, cfg, t)
-          if zone.queue_length + zone.busy_servers + pending_count >= cfg.capacity || inlet_wait > 0.0 ||
-              (!reserved && pending_count > 0)
-            _hold_at_feeder!(world, e, t)
-            _wake_feeder!(world, fel, e.zone_id, cfg, t)
+    if zone.is_conveyor
+        inlet_wait = _inlet_clear_delay(world, e.zone_id, zone, cfg, t)
+        if zone.queue_length + zone.busy_servers + pending_count >= cfg.capacity || inlet_wait > 0.0 ||
+           (!reserved && pending_count > 0)
+            _hold_at_feeder!(world, zone, e, t)
+            _wake_feeder!(world, fel, e.zone_id, zone, cfg, t)
             return
         end
     end
 
     # ── Record system-entry time (first time we see this entity)
-    is_first_entry = !haskey(world.entry_times, e.entity_id)
-    if is_first_entry
-        world.entry_times[e.entity_id] = t
-    end
+    is_first_entry = record_first_entry_time!(world.entry_times, e.entity_id, t)
 
     # ── Fork-join: if this is a FORK zone, spawn sub-entities and return
     if cfg.fork_join !== nothing
         _handle_fork!(world, fel, configs, rng, e, cfg.fork_join, t)
         # Only self-schedule next external arrival if THIS arrival was external
-        e.is_external && _schedule_next_arrival!(world, fel, configs, rng, e.zone_id, cfg, t)
+        e.is_external && _schedule_next_arrival!(world, fel, zone, configs, rng, e.zone_id, cfg, t)
         return
     end
 
@@ -170,14 +167,12 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
         record_arrival!(world.stats)
         _record_arrival_optional!(pipeline)
         _record_zone_arrival!(world, e.zone_id)
-        if is_first_entry && !isempty(world.zone_stats)
-            sys_zs = get(world.zone_stats, 0, nothing)
+        if is_first_entry
+            sys_zs = get_system_zone_stats_fast(world)
             sys_zs !== nothing && record_arrival!(sys_zs)
         end
 
-        pmode = !isempty(world.zone_attributes) ?
-                SimCore.get_zone_attribute(world, e.zone_id, "_process_mode", cfg.process_mode) :
-                cfg.process_mode
+        pmode = zone.process_mode
 
         if pmode === :custom
             # Custom DEVS process mode: place entity in queue/station without auto-scheduling ProcessComplete
@@ -187,8 +182,9 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             _enqueue_entity!(world, zone, cfg, e.entity_id, e.priority, t)
             if cfg.routing isa FixedRoute && !isempty(world.port_directory.wires)
                 dzid = cfg.routing.to
-                if haskey(world.zone_states, dzid) && haskey(configs, dzid)
-                    _try_pull_from_upstream_queues!(world, fel, configs, rng, dzid, world.zone_states[dzid], configs[dzid], t)
+                dz = get_zone_or_nothing(world, dzid)
+                if dz !== nothing && haskey(configs, dzid)
+                    _try_pull_from_upstream_queues!(world, fel, configs, rng, dzid, dz, _get_zone_cfg(world, dz, configs, dzid), t)
                 end
             end
         elseif zone.busy_servers < zone.num_servers
@@ -196,26 +192,29 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             zone.busy_servers += 1
             agent = DESAgent(t, e.zone_id, e.priority, t)   # service_start_time = t → Wq = 0
             add_des_agent!(world, e.entity_id, agent)
-            cmode = !isempty(world.zone_attributes) ?
-                    SimCore.get_zone_attribute(world, e.zone_id, "_conveyor_mode", cfg.conveyor_mode) :
-                    cfg.conveyor_mode
+            cmode = zone.conveyor_mode
 
             if cmode === :indexing
-                plen = Float64(SimCore.get_zone_attribute(world, e.zone_id, "_path_length", cfg.path_length))
-                spd  = Float64(SimCore.get_zone_attribute(world, e.zone_id, "_nominal_speed", cfg.nominal_speed))
+                plen = zone.path_length
+                spd  = zone.nominal_speed
                 k = SimCore.EntityKinematics(e.zone_id, plen, 0.0, t; exit_event_id=UInt64(0))
                 k.nominal_speed = spd
                 world.entity_kinematics[e.entity_id] = k
-                _ensure_index_pulse!(world, fel, e.zone_id, cfg, t)
+                _ensure_index_pulse!(world, fel, e.zone_id, zone, cfg, t)
             else
                 # Free-flow belt that is halted by a blocked outlet carries new products at rest.
-                halted = cmode === :free_flow && _is_conveyor_zone(world, e.zone_id, cfg) && _belt_halted(world, e.zone_id)
-                service_time = _compute_service_duration!(world, rng, e.zone_id, e.entity_id, cfg)
+                halted = cmode === :free_flow && zone.is_conveyor && _belt_halted(world, e.zone_id)
+                service_time = _compute_service_duration!(world, zone, rng, e.zone_id, e.entity_id, cfg)
+                t_done = t + service_time
                 cev_id = halted ? UInt64(0) :
-                         schedule!(fel, ProcessComplete(e.entity_id, e.zone_id, t + service_time), t + service_time)
-                if cfg.is_conveyor || cmode !== :free_flow || !isempty(world.entity_kinematics) || !isempty(world.zone_attributes)
-                    plen = Float64(SimCore.get_zone_attribute(world, e.zone_id, "_path_length", cfg.path_length))
-                    spd  = Float64(SimCore.get_zone_attribute(world, e.zone_id, "_nominal_speed", cfg.nominal_speed))
+                         schedule_packed!(
+                             fel,
+                             PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.zone_id), Int32(0), UInt32(0), e.entity_id, UInt64(0), t_done, 0.0),
+                             t_done,
+                         )
+                if zone.is_conveyor || cmode !== :free_flow || world.has_conveyor_zones || !isempty(world.entity_kinematics)
+                    plen = zone.path_length
+                    spd  = zone.nominal_speed
                     k = SimCore.EntityKinematics(e.zone_id, plen, spd, t; exit_event_id=cev_id)
                     halted && (k.current_speed = 0.0)
                     world.entity_kinematics[e.entity_id] = k
@@ -234,9 +233,9 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
     end
 
     # ── Schedule next arrival from this zone's Poisson/NHPP process.
-    e.is_external && _schedule_next_arrival!(world, fel, configs, rng, e.zone_id, cfg, t)
-    _is_conveyor_zone(world, e.zone_id, cfg) && _wake_feeder!(world, fel, e.zone_id, cfg, t)
-    reserved && _is_conveyor_zone(world, e.zone_id, cfg) &&
+    e.is_external && _schedule_next_arrival!(world, fel, zone, configs, rng, e.zone_id, cfg, t)
+    zone.is_conveyor && _wake_feeder!(world, fel, e.zone_id, zone, cfg, t)
+    reserved && zone.is_conveyor &&
         _release_upstream!(world, fel, configs, e.zone_id, t)
 end
 
@@ -255,26 +254,27 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                    pipeline::Union{Nothing,StatsPipeline}=nothing,
                    sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
     zone = get_zone(world, e.station_id)
-    cfg  = configs[e.station_id]
+    cfg  = _get_zone_cfg(world, zone, configs, e.station_id)
 
     # ── Time-average stats for interval since last event
     _update_time_averages!(world, zone, e.station_id, t; pipeline=pipeline)
 
     # ── Any conveyor holds its outlet item while a fixed-route destination is full.
-    cmode = !isempty(world.zone_attributes) ?
-            SimCore.get_zone_attribute(world, e.station_id, "_conveyor_mode", cfg.conveyor_mode) :
-            cfg.conveyor_mode
-    is_conveyor = _is_conveyor_zone(world, e.station_id, cfg)
+    cmode = zone.conveyor_mode
+    is_conveyor = zone.is_conveyor
     # Every internal transfer is lossless: the product waits where it is until a destination accepts it.
     override = isempty(world.entity_route_overrides) ? nothing : get(world.entity_route_overrides, e.entity_id, nothing)
-    lossless = !(cfg.routing isa ExitSystem) || override !== nothing
+    lossless = zone.routing_kind != 0x00 || override !== nothing
     outlet_wait = if override !== nothing
         override > 0 ? _dest_wait(world, configs, Int(override), t) : 0.0
+    elseif zone.routing_kind == 0x00
+        0.0
+    elseif zone.routing_kind == 0x01 && isempty(world.entity_route_overrides)
+        _dest_wait(world, configs, zone.fixed_route_to, t)
     else
         lossless ? _outlet_wait(world, configs, e.station_id, cfg, t) : 0.0
     end
-    held_override = Bool(SimCore.get_zone_attribute(world, e.station_id, "_infeed_held", false))
-    if held_override
+    if zone.infeed_held
         _hold_outlet!(world, fel, configs, e.entity_id, e.station_id, cfg, cmode, 0.5, t)
         return
     end
@@ -297,7 +297,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
         zone_sojourn = t - agent.arrival_time
 
         # ── Check fork-join: is this entity a sub-task completing?
-        if haskey(world.sub_entity_map, e.entity_id)
+        if !isempty(world.sub_entity_map) && haskey(world.sub_entity_map, e.entity_id)
             _record_zone_departure!(world, e.station_id, wait_time, zone_sojourn)
             _handle_join!(world, fel, configs, rng, e.entity_id, t; pipeline=pipeline)
             remove_des_agent!(world, e.entity_id)
@@ -305,16 +305,39 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             record_departure!(world.stats, wait_time, zone_sojourn)
             _record_departure_optional!(pipeline, wait_time, zone_sojourn)
             _record_zone_departure!(world, e.station_id, wait_time, zone_sojourn)
-            route_outcome = _route_entity!(world, fel, configs, rng, e.entity_id, agent, cfg, t, wait_time,
-                                           lossless ? _open_routing(world, configs, rng, cfg, t) : cfg.routing)
-            if haskey(world.zone_stats, 0)
-                prio_key = -100 - agent.priority
-                pstats = get!(world.zone_stats, prio_key) do
-                    s = SimStats()
-                    s.warmup_complete = world.zone_stats[0].warmup_complete
-                    s
+            route_outcome = if override === nothing && zone.routing_kind == 0x00
+                _record_system_exit!(world, e.entity_id, agent.arrival_time, t, wait_time)
+                :exit
+            elseif override === nothing && zone.routing_kind == 0x01
+                _record_routed_wait!(world, wait_time)
+                _schedule_routed_arrival!(world, fel, e.entity_id, zone.fixed_route_to, agent.priority, t, e.station_id, zone)
+                :routed
+            else
+                _route_entity!(world, fel, configs, rng, e.entity_id, agent, cfg, t, wait_time,
+                               lossless ? _open_routing(world, configs, rng, cfg, t) : cfg.routing, zone)
+            end
+            sys_zs = get_system_zone_stats_fast(world)
+            if sys_zs !== nothing
+                pstats = if agent.priority == 0
+                    p0 = world.prio0_zone_stats
+                    if p0 === nothing
+                        p0 = get!(world.zone_stats, -100) do
+                            s = SimStats()
+                            s.warmup_complete = sys_zs.warmup_complete
+                            s
+                        end
+                        world.prio0_zone_stats = p0
+                    end
+                    p0
+                else
+                    prio_key = -100 - agent.priority
+                    get!(world.zone_stats, prio_key) do
+                        s = SimStats()
+                        s.warmup_complete = sys_zs.warmup_complete
+                        s
+                    end
                 end
-                pstats.warmup_complete = world.zone_stats[0].warmup_complete
+                pstats.warmup_complete = sys_zs.warmup_complete
                 if route_outcome === :exit
                     record_departure!(pstats, wait_time, zone_sojourn)
                 elseif pstats.warmup_complete
@@ -335,12 +358,16 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             world.des_agents[next_id] = DESAgent(next_agent.arrival_time,
                                                   next_agent.current_zone,
                                                   next_agent.priority, t)
-            service_time = _compute_service_duration!(world, rng, e.station_id, next_id, cfg)
-            cev_id = schedule!(fel, ProcessComplete(next_id, e.station_id, t + service_time),
-                               t + service_time)
-            if cmode === :accumulating || !isempty(world.entity_kinematics)
-                plen = Float64(SimCore.get_zone_attribute(world, e.station_id, "_path_length", cfg.path_length))
-                spd  = Float64(SimCore.get_zone_attribute(world, e.station_id, "_nominal_speed", cfg.nominal_speed))
+            service_time = _compute_service_duration!(world, zone, rng, e.station_id, next_id, cfg)
+            t_done = t + service_time
+            cev_id = schedule_packed!(
+                fel,
+                PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.station_id), Int32(0), UInt32(0), next_id, UInt64(0), t_done, 0.0),
+                t_done,
+            )
+            if cmode === :accumulating || world.has_conveyor_zones || !isempty(world.entity_kinematics)
+                plen = zone.path_length
+                spd  = zone.nominal_speed
                 world.entity_kinematics[next_id] =
                     SimCore.EntityKinematics(e.station_id, plen, spd, t; exit_event_id=cev_id)
             end
@@ -355,10 +382,10 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
     if cmode === :accumulating
         _recompute_accumulating_conveyor!(world, fel, configs, e.station_id, cfg, t)
     end
-    if !isempty(world.entity_kinematics) || !isempty(world.zone_attributes)
+    if world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics)
         _release_upstream!(world, fel, configs, e.station_id, t)
     end
-    is_conveyor && _wake_feeder!(world, fel, e.station_id, cfg, t)
+    is_conveyor && _wake_feeder!(world, fel, e.station_id, zone, cfg, t)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -380,7 +407,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                    pipeline::Union{Nothing,StatsPipeline}=nothing,
                    sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
     zone = get_zone(world, e.resource_id)
-    cfg  = configs[e.resource_id]
+    cfg  = _get_zone_cfg(world, zone, configs, e.resource_id)
 
     _update_time_averages!(world, zone, e.resource_id, t; pipeline=pipeline)
 
@@ -409,7 +436,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                    pipeline::Union{Nothing,StatsPipeline}=nothing,
                    sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
     zone = get_zone(world, e.zone_id)
-    cfg  = configs[e.zone_id]
+    cfg  = _get_zone_cfg(world, zone, configs, e.zone_id)
     zrng = get_zone_rng(world, e.zone_id, rng)
 
     _update_time_averages!(world, zone, e.zone_id, t; pipeline=pipeline)
@@ -426,7 +453,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             world.des_agents[next_id] = DESAgent(next_agent.arrival_time,
                                                   next_agent.current_zone,
                                                   next_agent.priority, t)
-            service_time = cfg.service_dist(zrng)
+            service_time = _sample_zone_service(zone, cfg, zrng)
             schedule!(fel, ProcessComplete(next_id, e.zone_id, t + service_time),
                       t + service_time)
         end
@@ -437,18 +464,48 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
         ttf = rand(zrng, Exponential(1.0 / cfg.failures.α))
         schedule!(fel, ResourceFailure(e.zone_id, 1.0f0, t + ttf), t + ttf)
     end
-    (!isempty(world.entity_kinematics) || !isempty(world.zone_attributes)) && _release_upstream!(world, fel, configs, e.zone_id, t)
+    (world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics)) &&
+        _release_upstream!(world, fel, configs, e.zone_id, t)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Fire & BMS Multi-Physics Interlocks (Phase P4)
 # ─────────────────────────────────────────────────────────────────────────────
 
+function _enqueue_control_bindings!(world::SimWorld, fel::FutureEventList,
+                                    zone_id::Int, triggered::Vector{SimCore.ActuatorBinding}, t::Float64)
+    for b in triggered
+        op = (b.action === :start_fan && b.float_arg <= 0.0) ? SimCore.OP_OPEN_VENT : SimCore.actuator_action_to_opcode(b.action)
+        if op !== nothing
+            f_arg = b.action === :stop_fan ? 0.0 : b.float_arg
+            push!(world.fluid_commands, SimCore.FluidCommand(op, b.target_id, 0, f_arg, t))
+        end
+        if b.action === :open_door
+            schedule!(fel, ScheduledChange{:OpenDoor}(zone_id, t), t)
+        end
+    end
+    return nothing
+end
+
+function _process_control_network_step!(world::SimWorld, fel::FutureEventList,
+                                        zone_id::Int, t::Float64)
+    net = world.control_network
+    net === nothing && return nothing
+    triggered = SimCore.evaluate_control_network!(net, t)
+    _enqueue_control_bindings!(world, fel, zone_id, triggered, t)
+    t_next = SimCore.next_pending_delay_time(net)
+    if isfinite(t_next) && t_next > t + 1.0e-12
+        schedule!(fel, ScheduledChange{:ControlTick}(zone_id, t_next), t_next)
+    end
+    return nothing
+end
+
 """
     dispatch!(world, fel, configs, rng, e::ScheduledChange{:DetectorTrip}, t)
 
-Handles virtual fire/smoke detector trip from fluid domain, scheduling building management
-actuator responses (door releases, smoke extract fans, evacuation alarms).
+Handles virtual fire/smoke detector trip from fluid domain. When `world.control_network`
+is configured, evaluates `&CTRL` boolean/delay/deadband logic and emits targeted
+`FluidCommand`s; otherwise preserves the legacy OpenDoor (+0.1s) + StartFan (+0.5s) interlocks.
 """
 function dispatch!(world::SimWorld, fel::FutureEventList,
                    configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
@@ -461,9 +518,31 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
         _update_time_averages!(world, zone, zone_id, t; pipeline=pipeline)
     end
 
-    # Schedule immediate or delayed BMS interlocks: door unlatch and smoke extract fan
-    schedule!(fel, ScheduledChange{:OpenDoor}(zone_id, t + 0.1), t + 0.1)
-    schedule!(fel, ScheduledChange{:StartFan}(zone_id, t + 0.5), t + 0.5)
+    if world.control_network !== nothing
+        _process_control_network_step!(world, fel, zone_id, t)
+    else
+        # Legacy fallback when no ControlNetwork is attached
+        schedule!(fel, ScheduledChange{:OpenDoor}(zone_id, t + 0.1), t + 0.1)
+        schedule!(fel, ScheduledChange{:StartFan}(zone_id, t + 0.5), t + 0.5)
+    end
+end
+
+"""
+    dispatch!(world, fel, configs, rng, e::ScheduledChange{:ControlTick}, t)
+
+Evaluates matured `TimeDelayNode` / delayed `ActuatorBinding` timers in `world.control_network`.
+"""
+function dispatch!(world::SimWorld, fel::FutureEventList,
+                   configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
+                   e::ScheduledChange{:ControlTick}, t::Float64;
+                   pipeline::Union{Nothing,StatsPipeline}=nothing,
+                   sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
+    zone_id = e.zone_id
+    if haskey(world.zone_states, zone_id)
+        zone = get_zone(world, zone_id)
+        _update_time_averages!(world, zone, zone_id, t; pipeline=pipeline)
+    end
+    _process_control_network_step!(world, fel, zone_id, t)
 end
 
 """
@@ -626,9 +705,8 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
     end
 
     # 4. Release upstream if needed
-    if haskey(configs, e.station_id)
-        cfg = configs[e.station_id]
-        (!isempty(world.entity_kinematics) || !isempty(world.zone_attributes)) && _release_upstream!(world, fel, configs, e.station_id, t)
+    if world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics)
+        _release_upstream!(world, fel, configs, e.station_id, t)
     end
 end
 
@@ -687,6 +765,40 @@ end
 # Internal helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+@inline function _get_zone_cfg(world::SimWorld, zone::ZoneState, configs::Dict{Int,ZoneConfig}, zone_id::Int)::ZoneConfig
+    cfg = configs[zone_id]
+    zone.cached_config !== cfg && _bind_zone_config!(world, zone, cfg)
+    return cfg
+end
+
+@inline function _sample_zone_service(zone::ZoneState, cfg::ZoneConfig, zrng::AbstractRNG)::Float64
+    sk = zone.service_kind
+    sk == 0x01 && return rand(zrng, Exponential(zone.service_param1))
+    sk == 0x02 && return zone.service_param1
+    sk == 0x03 && return rand(zrng, Erlang(zone.service_param2, zone.service_param1))
+    return Float64(cfg.service_dist(zrng))
+end
+
+@inline function _routes_to(@nospecialize(r::RoutingPolicy), dest_id::Int)::Bool
+    if r isa FixedRoute
+        return r.to == dest_id
+    elseif r isa ExitSystem
+        return false
+    elseif r isa ProbRoute
+        for (d, p) in r.choices
+            p > 0.0 && d === dest_id && return true
+        end
+        return false
+    elseif r isa ShortestQueueRoute
+        return dest_id in r.candidates
+    elseif r isa RoundRobinRoute
+        return dest_id in r.candidates
+    elseif r isa DynamicPolicyRoute
+        return dest_id in r.candidates
+    end
+    return false
+end
+
 """
     _update_time_averages!(world, zone, zone_id, t)
 
@@ -717,26 +829,22 @@ function _update_time_averages!(world::SimWorld, zone::ZoneState, zone_id::Int, 
             _record_uptime_optional!(pipeline, dt)
         end
 
-        # Per-zone stats (for multi-zone network validation).
-        # Guard: skip the Dict lookup entirely for single-zone simulations where
-        # world.zone_stats is empty (avoids a hash-miss on every event).
-        if !isempty(world.zone_stats)
-            zs = get(world.zone_stats, zone_id, nothing)
-            if zs !== nothing
-                zs.warmup_complete = world.stats.warmup_complete
-                record_queue_length!(zs, n_in_system, dt)
-                # Track machine UPTIME (for availability = uptime/elapsed_sim_time)
-                # Also track server busy fraction for utilization metric
-                if zone.num_servers > 0
-                    record_uptime!(zs, dt)   # machine is up during this interval
-                    if zone.busy_servers > 0
-                        frac_busy = zone.busy_servers / zone.num_servers
-                        record_utilization!(zs, frac_busy * dt)
-                    end
+        # Per-zone stats (via dense vector on SimWorld when zone_id > 0).
+        zs = get_zone_stats_fast(world, zone_id)
+        if zs !== nothing
+            zs.warmup_complete = world.stats.warmup_complete
+            record_queue_length!(zs, n_in_system, dt)
+            # Track machine UPTIME (for availability = uptime/elapsed_sim_time)
+            # Also track server busy fraction for utilization metric
+            if zone.num_servers > 0
+                record_uptime!(zs, dt)   # machine is up during this interval
+                if zone.busy_servers > 0
+                    frac_busy = zone.busy_servers / zone.num_servers
+                    record_utilization!(zs, frac_busy * dt)
                 end
-                # Note: when num_servers == 0 (machine down), neither uptime nor
-                # busy_time accrues — this is the correct semantics.
             end
+            # Note: when num_servers == 0 (machine down), neither uptime nor
+            # busy_time accrues — this is the correct semantics.
         end
     end
     zone.last_event_time = t
@@ -749,18 +857,19 @@ end
 Record true end-to-end system sojourn W = t_exit - t_entry into `world.zone_stats[0]` if present.
 """
 @inline function _record_system_exit!(world::SimWorld, entity_id::UInt64, fallback_entry_t::Float64, t::Float64, final_wait::Float64=0.0)
-    entry_t = get(world.entry_times, entity_id, fallback_entry_t)
+    entry_t = pop!(world.entry_times, entity_id, fallback_entry_t)
     total_sojourn = max(0.0, t - entry_t)
-    if haskey(world.zone_stats, 0)
-        record_departure!(world.zone_stats[0], final_wait, total_sojourn)
+    sys_zs = get_system_zone_stats_fast(world)
+    if sys_zs !== nothing
+        record_departure!(sys_zs, final_wait, total_sojourn)
     end
-    delete!(world.entry_times, entity_id)
     remove_des_agent!(world, entity_id)   # hot path: skip 3 wasted Dict ops
 end
 
 @inline function _record_routed_wait!(world::SimWorld, wait_time::Float64)
-    if haskey(world.zone_stats, 0) && world.zone_stats[0].warmup_complete
-        world.zone_stats[0].wait_time_sum += wait_time
+    sys_zs = get_system_zone_stats_fast(world)
+    if sys_zs !== nothing && sys_zs.warmup_complete
+        sys_zs.wait_time_sum += wait_time
     end
 end
 
@@ -775,11 +884,12 @@ Route or remove an entity based on the zone's `RoutingPolicy`.
 - `RoundRobinRoute(candidates)`: cycle across candidate zones
 - `DynamicPolicyRoute(candidates, fn)`: invoke `fn(world, entity_id, agent, candidates)`
 """
-function _route_entity!(world::SimWorld, fel::FutureEventList,
+@inline function _route_entity!(world::SimWorld, fel::FutureEventList,
                         configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
                         entity_id::UInt64, agent::DESAgent,
                         cfg::ZoneConfig, t::Float64, wait_time::Float64=0.0,
-                        routing::RoutingPolicy=cfg.routing)
+                        @nospecialize(routing::RoutingPolicy=cfg.routing),
+                        src_zone::Union{Nothing,ZoneState}=nothing)
     # I-2: Check for hook-level one-shot route_to! override first
     if !isempty(world.entity_route_overrides) && haskey(world.entity_route_overrides, entity_id)
         dest_override = pop!(world.entity_route_overrides, entity_id)
@@ -788,7 +898,7 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
             return :exit
         else
             _record_routed_wait!(world, wait_time)
-            _schedule_routed_arrival!(world, fel, entity_id, dest_override, agent.priority, t, cfg.id)
+            _schedule_routed_arrival!(world, fel, entity_id, dest_override, agent.priority, t, cfg.id, src_zone)
             return :routed
         end
     end
@@ -801,7 +911,7 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
         dest = routing.to
         _record_routed_wait!(world, wait_time)
         # Keep entity in world; update current_zone for DESAgent
-        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id)
+        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id, src_zone)
         # Routed arrival: is_external=false — does NOT trigger next external arrival at dest
         return :routed
 
@@ -812,7 +922,7 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
             return :exit
         else
             _record_routed_wait!(world, wait_time)
-            _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id)
+            _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id, src_zone)
             # Routed arrival: is_external=false — does NOT trigger next external arrival at dest
             return :routed
         end
@@ -826,8 +936,8 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
         best_dest = cands[1]
         best_load = typemax(Int)
         for cid in cands
-            if haskey(world.zone_states, cid)
-                z = world.zone_states[cid]
+            z = get_zone_or_nothing(world, cid)
+            if z !== nothing
                 # Load = waiting in queue + fractional utilization or busy count
                 load = z.queue_length * 1000 + z.busy_servers
                 if load < best_load
@@ -837,7 +947,7 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
             end
         end
         _record_routed_wait!(world, wait_time)
-        _schedule_routed_arrival!(world, fel, entity_id, best_dest, agent.priority, t, cfg.id)
+        _schedule_routed_arrival!(world, fel, entity_id, best_dest, agent.priority, t, cfg.id, src_zone)
         return :routed
 
     elseif routing isa RoundRobinRoute
@@ -850,7 +960,7 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
         routing.cursor = idx
         dest = cands[idx]
         _record_routed_wait!(world, wait_time)
-        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id)
+        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id, src_zone)
         return :routed
 
     elseif routing isa DynamicPolicyRoute
@@ -865,7 +975,7 @@ function _route_entity!(world::SimWorld, fel::FutureEventList,
             return :exit
         end
         _record_routed_wait!(world, wait_time)
-        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id)
+        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id, src_zone)
         return :routed
     end
     return :unknown
@@ -873,21 +983,50 @@ end
 
 function _schedule_routed_arrival!(world::SimWorld, fel::FutureEventList,
                                    entity_id::UInt64, dest::Int, priority::Int, t::Float64,
-                                   from_zone::Int = 0)
-    wire_delay = (from_zone > 0 && !isempty(world.zone_attributes)) ?
-                 max(0.0, Float64(SimCore.get_zone_attribute(world, from_zone, "_wire_delay_to_$(dest)", 0.0))) :
-                 0.0
-    t_arr = wire_delay > 0.0 ? from_picoseconds(to_picoseconds(t) + to_picoseconds(wire_delay)) : t
-    if wire_delay == 0.0
-        pending = SimCore.get_zone_attribute(world, dest, "_pending_arrivals", nothing)
-        if pending === nothing
-            pending = Set{UInt64}()
-            SimCore.set_zone_attribute!(world, dest, "_pending_arrivals", pending)
+                                   from_zone::Int = 0, src_zone::Union{Nothing, ZoneState} = nothing)
+    wire_delay = 0.0
+    wire_delay_ps = Int64(0)
+    if from_zone > 0
+        sz = src_zone !== nothing ? src_zone : get_zone_or_nothing(world, from_zone)
+        if sz !== nothing
+            if sz.single_wire_to == dest
+                wire_delay = sz.single_wire_delay
+                wire_delay_ps = sz.single_wire_delay_ps
+            elseif !isempty(sz.wire_delays)
+                wire_delay = max(0.0, get(sz.wire_delays, dest, 0.0))
+                wire_delay > 0.0 && (wire_delay_ps = to_picoseconds(wire_delay))
+            end
+        elseif !isempty(world.zone_attributes)
+            wire_delay = max(0.0, Float64(SimCore.get_zone_attribute(world, from_zone, "_wire_delay_to_$(dest)", 0.0)))
+            wire_delay > 0.0 && (wire_delay_ps = to_picoseconds(wire_delay))
         end
-        push!(pending, entity_id)
+    end
+    t_ps_arr = typemin(Int64)
+    t_arr = if wire_delay > 0.0
+        t_ps_arr = to_picoseconds(t) + wire_delay_ps
+        from_picoseconds(t_ps_arr)
+    else
+        t
+    end
+    if wire_delay == 0.0
+        dz = get_zone_or_nothing(world, dest)
+        if dz !== nothing
+            push!(dz.pending_arrivals, entity_id)
+        else
+            pending = SimCore.get_zone_attribute(world, dest, "_pending_arrivals", nothing)
+            if pending === nothing
+                pending = Set{UInt64}()
+                SimCore.set_zone_attribute!(world, dest, "_pending_arrivals", pending)
+            end
+            push!(pending, entity_id)
+        end
     end
     world.des_agents[entity_id] = DESAgent(t_arr, dest, priority, Inf)
-    schedule!(fel, EntityArrival(entity_id, dest, t_arr, priority, false), t_arr)
+    pe = PackedEvent(
+        EV_ENTITY_ARRIVAL, 0x00, 0x0000, Int32(dest), Int32(priority), UInt32(0),
+        entity_id, UInt64(0), t_arr, 0.0,
+    )
+    schedule_packed!(fel, pe, t_arr; t_ps = t_ps_arr)
     return nothing
 end
 
@@ -899,10 +1038,41 @@ Schedule the next entity arrival for a zone based on `cfg.arrival::ArrivalProces
 - `PoissonArrival(λ)`: homogeneous Poisson with rate λ
 - `NHPPArrival(sched)`: NHPP via thinning (Lewis & Shedler 1979)
 """
-function _schedule_next_arrival!(world::SimWorld, fel::FutureEventList,
-                                  configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
-                                  zone_id::Int, cfg::ZoneConfig, t::Float64)
-    _schedule_next_arrival!(world, fel, rng, zone_id, cfg.arrival, t)
+@inline function _schedule_next_arrival!(world::SimWorld, fel::FutureEventList, zone::ZoneState,
+                                          configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
+                                          zone_id::Int, cfg::ZoneConfig, t::Float64)
+    ak = zone.arrival_kind
+    ak == 0x00 && return nothing
+    if ak == 0x01
+        zrng = get_zone_rng(world, zone_id, rng)
+        Δt = rand(zrng, Exponential(zone.arrival_rate_inv))
+        t_next = t + Δt
+        pe = PackedEvent(
+            EV_ENTITY_ARRIVAL, 0x01, 0x0000, Int32(zone_id), Int32(0), UInt32(0),
+            new_entity_id!(world, zone_id), UInt64(0), t_next, 0.0,
+        )
+        schedule_packed!(fel, pe, t_next)
+        return nothing
+    end
+    arr = cfg.arrival
+    if arr isa NHPPArrival
+        return _schedule_next_arrival!(world, fel, rng, zone_id, arr, t)
+    end
+    return _schedule_next_arrival!(world, fel, rng, zone_id, arr, t)
+end
+
+@inline function _schedule_next_arrival!(world::SimWorld, fel::FutureEventList,
+                                          configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
+                                          zone_id::Int, cfg::ZoneConfig, t::Float64)
+    arr = cfg.arrival
+    if arr isa NoArrival
+        return nothing
+    elseif arr isa PoissonArrival
+        return _schedule_next_arrival!(world, fel, rng, zone_id, arr, t)
+    elseif arr isa NHPPArrival
+        return _schedule_next_arrival!(world, fel, rng, zone_id, arr, t)
+    end
+    return _schedule_next_arrival!(world, fel, rng, zone_id, arr, t)
 end
 
 # Dispatch on ArrivalProcess subtype — zero-overhead, closed extension point
@@ -914,7 +1084,12 @@ function _schedule_next_arrival!(world::SimWorld, fel::FutureEventList,
                                   a::PoissonArrival, t::Float64)
     zrng = get_zone_rng(world, zone_id, rng)
     Δt = rand(zrng, Exponential(1.0 / a.rate))
-    schedule!(fel, EntityArrival(new_entity_id!(world, zone_id), zone_id, t + Δt), t + Δt)
+    t_next = t + Δt
+    pe = PackedEvent(
+        EV_ENTITY_ARRIVAL, 0x01, 0x0000, Int32(zone_id), Int32(0), UInt32(0),
+        new_entity_id!(world, zone_id), UInt64(0), t_next, 0.0,
+    )
+    schedule_packed!(fel, pe, t_next)
     return nothing
 end
 
@@ -924,7 +1099,11 @@ function _schedule_next_arrival!(world::SimWorld, fel::FutureEventList,
     zrng = get_zone_rng(world, zone_id, rng)
     t_next = next_nhpp_arrival(a.schedule, t, zrng)
     if isfinite(t_next)
-        schedule!(fel, EntityArrival(new_entity_id!(world, zone_id), zone_id, t_next), t_next)
+        pe = PackedEvent(
+            EV_ENTITY_ARRIVAL, 0x01, 0x0000, Int32(zone_id), Int32(0), UInt32(0),
+            new_entity_id!(world, zone_id), UInt64(0), t_next, 0.0,
+        )
+        schedule_packed!(fel, pe, t_next)
     end
     return nothing
 end
@@ -1048,8 +1227,8 @@ end
 
 Record an arrival in the per-zone SimStats (if registered).
 """
-function _record_zone_arrival!(world::SimWorld, zone_id::Int)
-    zs = get(world.zone_stats, zone_id, nothing)
+@inline function _record_zone_arrival!(world::SimWorld, zone_id::Int)
+    zs = get_zone_stats_fast(world, zone_id)
     zs !== nothing && record_arrival!(zs)
 end
 
@@ -1058,9 +1237,9 @@ end
 
 Record a departure in the per-zone SimStats (if registered).
 """
-function _record_zone_departure!(world::SimWorld, zone_id::Int,
-                                  wait_time::Float64, sojourn::Float64)
-    zs = get(world.zone_stats, zone_id, nothing)
+@inline function _record_zone_departure!(world::SimWorld, zone_id::Int,
+                                          wait_time::Float64, sojourn::Float64)
+    zs = get_zone_stats_fast(world, zone_id)
     zs !== nothing && record_departure!(zs, wait_time, sojourn)
 end
 
@@ -1130,6 +1309,7 @@ _mean_service_time(cfg::ZoneConfig) = mean(cfg.service_dist.dist)
 
 @inline function _compute_service_duration!(
     world::SimWorld,
+    zone::ZoneState,
     rng::AbstractRNG,
     zone_id::Int,
     entity_id::UInt64,
@@ -1138,7 +1318,7 @@ _mean_service_time(cfg::ZoneConfig) = mean(cfg.service_dist.dist)
     base_st = if !isempty(world.zone_service_override) && haskey(world.zone_service_override, (zone_id, entity_id))
         pop!(world.zone_service_override, (zone_id, entity_id))
     else
-        cfg.service_dist(get_zone_rng(world, zone_id, rng))
+        _sample_zone_service(zone, cfg, get_zone_rng(world, zone_id, rng))
     end
     extra_setup = if !isempty(world.zone_setup_time) && haskey(world.zone_setup_time, (zone_id, entity_id))
         pop!(world.zone_setup_time, (zone_id, entity_id))
@@ -1148,12 +1328,44 @@ _mean_service_time(cfg::ZoneConfig) = mean(cfg.service_dist.dist)
     return max(0.0001, base_st + extra_setup)
 end
 
-_is_conveyor_zone(world::SimWorld, zone_id::Int, cfg::ZoneConfig)::Bool =
-    cfg.is_conveyor || (!isempty(world.zone_attributes) &&
-                        Bool(SimCore.get_zone_attribute(world, zone_id, "_is_conveyor", false)))
+@inline function _compute_service_duration!(
+    world::SimWorld,
+    rng::AbstractRNG,
+    zone_id::Int,
+    entity_id::UInt64,
+    cfg::ZoneConfig
+)::Float64
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return _compute_service_duration!(world, z, rng, zone_id, entity_id, cfg)
+    base_st = if !isempty(world.zone_service_override) && haskey(world.zone_service_override, (zone_id, entity_id))
+        pop!(world.zone_service_override, (zone_id, entity_id))
+    else
+        Float64(cfg.service_dist(get_zone_rng(world, zone_id, rng)))
+    end
+    extra_setup = if !isempty(world.zone_setup_time) && haskey(world.zone_setup_time, (zone_id, entity_id))
+        pop!(world.zone_setup_time, (zone_id, entity_id))
+    else
+        0.0
+    end
+    return max(0.0001, base_st + extra_setup)
+end
+
+@inline function _is_conveyor_zone(world::SimWorld, zone_id::Int, cfg::ZoneConfig)::Bool
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return z.is_conveyor
+    return cfg.is_conveyor || (!isempty(world.zone_attributes) &&
+                               Bool(SimCore.get_zone_attribute(world, zone_id, "_is_conveyor", false)))
+end
 
 # Centre-to-centre distance between neighbouring products: footprint (pitch) plus the commanded gap.
-function _conveyor_spacing(world::SimWorld, zone_id::Int, cfg::ZoneConfig)::Float64
+@inline function _conveyor_spacing(world::SimWorld, zone_id::Int, zone::ZoneState)::Float64
+    zone.conveyor_mode === :free_flow && return zone.conveyor_pitch
+    return zone.conveyor_pitch + zone.conveyor_gap
+end
+
+@inline function _conveyor_spacing(world::SimWorld, zone_id::Int, cfg::ZoneConfig)::Float64
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return _conveyor_spacing(world, zone_id, z)
     cmode = SimCore.get_zone_attribute(world, zone_id, "_conveyor_mode", cfg.conveyor_mode)
     pitch = Float64(SimCore.get_zone_attribute(world, zone_id, "_conveyor_pitch", cfg.conveyor_pitch))
     cmode === :free_flow && return pitch
@@ -1162,6 +1374,7 @@ end
 
 # A free-flow belt is halted when its items were frozen by a blocked outlet.
 function _belt_halted(world::SimWorld, zone_id::Int)::Bool
+    isempty(world.entity_kinematics) && return false
     for (_, k) in world.entity_kinematics
         k.zone_id == zone_id && k.current_speed == 0.0 && k.exit_event_id == 0 && return true
     end
@@ -1169,7 +1382,31 @@ function _belt_halted(world::SimWorld, zone_id::Int)::Bool
 end
 
 # Seconds until the conveyor inlet can take another product: 0 = clear now, Inf = not before a release.
-function _inlet_clear_delay(world::SimWorld, zone_id::Int, cfg::ZoneConfig, t::Float64)::Float64
+function _inlet_clear_delay(world::SimWorld, zone_id::Int, zone::ZoneState, cfg::ZoneConfig, t::Float64)::Float64
+    isempty(world.entity_kinematics) && return 0.0
+    rear = Inf
+    rear_speed = 0.0
+    for (_, k) in world.entity_kinematics
+        k.zone_id == zone_id || continue
+        d = SimCore.kinematics_distance(k, t)
+        if d < rear
+            rear = d
+            rear_speed = k.current_speed
+        end
+    end
+    spacing = _conveyor_spacing(world, zone_id, zone)
+    rear >= spacing - 1e-9 && return 0.0
+    cmode = zone.conveyor_mode
+    if cmode === :indexing
+        zone.index_pulse_active || return Inf
+        return max(1e-4, zone.conveyor_index_interval)
+    end
+    return rear_speed > 0.0 ? (spacing - rear) / rear_speed : Inf
+end
+
+@inline function _inlet_clear_delay(world::SimWorld, zone_id::Int, cfg::ZoneConfig, t::Float64)::Float64
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return _inlet_clear_delay(world, zone_id, z, cfg, t)
     isempty(world.entity_kinematics) && return 0.0
     rear = Inf
     rear_speed = 0.0
@@ -1192,36 +1429,42 @@ function _inlet_clear_delay(world::SimWorld, zone_id::Int, cfg::ZoneConfig, t::F
 end
 
 const _NO_DESTS = Int[]
-_routing_dests(::ExitSystem) = (_NO_DESTS, true)
-_routing_dests(r::FixedRoute) = ([r.to], false)
-_routing_dests(r::ShortestQueueRoute) = (r.candidates, false)
-_routing_dests(r::RoundRobinRoute) = (r.candidates, false)
-_routing_dests(r::DynamicPolicyRoute) = (r.candidates, false)
-_routing_dests(::RoutingPolicy) = (_NO_DESTS, true)
-function _routing_dests(r::ProbRoute)
-    dests = Int[]
-    can_exit = sum(p for (_, p) in r.choices; init=0.0) < 1.0 - 1e-12
-    for (d, p) in r.choices
-        p > 0.0 || continue
-        d === nothing ? (can_exit = true) : push!(dests, d)
+function _routing_dests(@nospecialize(r::RoutingPolicy))
+    if r isa ExitSystem
+        return (_NO_DESTS, true)
+    elseif r isa FixedRoute
+        return ([r.to], false)
+    elseif r isa ShortestQueueRoute
+        return (r.candidates, false)
+    elseif r isa RoundRobinRoute
+        return (r.candidates, false)
+    elseif r isa DynamicPolicyRoute
+        return (r.candidates, false)
+    elseif r isa ProbRoute
+        dests = Int[]
+        can_exit = sum(p for (_, p) in r.choices; init=0.0) < 1.0 - 1e-12
+        for (d, p) in r.choices
+            p > 0.0 || continue
+            d === nothing ? (can_exit = true) : push!(dests, d)
+        end
+        return dests, can_exit
     end
-    return dests, can_exit
+    return (_NO_DESTS, true)
 end
 
 # Seconds until `dest_id` can accept a product: 0 = open, Inf = not before it releases capacity.
-function _dest_wait(world::SimWorld, configs::Dict{Int, ZoneConfig}, dest_id::Int, t::Float64)::Float64
-    haskey(world.zone_states, dest_id) || return 0.0
-    dz = world.zone_states[dest_id]
-    dcfg = get(configs, dest_id, nothing)
-    cap = dcfg !== nothing ? min(dz.capacity, dcfg.capacity) : dz.capacity
-    pending = SimCore.get_zone_attribute(world, dest_id, "_pending_arrivals", nothing)
-    pending_count = pending === nothing ? 0 : length(pending)
+@inline function _dest_wait(world::SimWorld, configs::Dict{Int, ZoneConfig}, dest_id::Int, t::Float64)::Float64
+    dz = get_zone_or_nothing(world, dest_id)
+    dz === nothing && return 0.0
+    dcfg = _get_zone_cfg(world, dz, configs, dest_id)
+    cap = min(dz.capacity, dcfg.capacity)
+    pending_count = length(dz.pending_arrivals)
     # A failed server takes its slot out of service.
-    failed = dcfg !== nothing ? max(0, dcfg.num_servers - dz.num_servers) : 0
+    failed = max(0, dcfg.num_servers - dz.num_servers)
     (dz.queue_length + dz.busy_servers + pending_count) >= cap - failed && return Inf
-    if dcfg !== nothing && _is_conveyor_zone(world, dest_id, dcfg)
+    if dz.is_conveyor
         pending_count > 0 && return Inf
-        return _inlet_clear_delay(world, dest_id, dcfg, t)
+        return _inlet_clear_delay(world, dest_id, dz, dcfg, t)
     end
     return 0.0
 end
@@ -1230,13 +1473,14 @@ end
 function _override_wait(world::SimWorld, configs::Dict{Int, ZoneConfig}, station_id::Int,
                         cfg::ZoneConfig, t::Float64)::Union{Nothing, Float64}
     isempty(world.entity_route_overrides) && return nothing
-    is_conv = _is_conveyor_zone(world, station_id, cfg)
-    parked = SimCore.get_zone_attribute(world, station_id, "_parked", nothing)
+    sz = get_zone_or_nothing(world, station_id)
+    is_conv = sz !== nothing ? sz.is_conveyor : _is_conveyor_zone(world, station_id, cfg)
+    parked = sz !== nothing ? sz.parked : SimCore.get_zone_attribute(world, station_id, "_parked", nothing)
     best = nothing
     for (uid, dest) in world.entity_route_overrides
         agent = get_des_agent(world, uid)
         (agent === nothing || agent.current_zone != station_id) && continue
-        waiting = parked !== nothing && uid in parked
+        waiting = parked !== nothing && !isempty(parked) && (uid in parked)
         if !waiting && is_conv
             k = get(world.entity_kinematics, uid, nothing)
             waiting = k !== nothing && k.zone_id == station_id && k.exit_event_id == 0 && k.base_distance >= k.path_length - 1e-6
@@ -1332,15 +1576,29 @@ function _attr_list!(world::SimWorld, zone_id::Int, key::String, ::Type{T}) wher
 end
 
 function _has_parked(world::SimWorld, zone_id::Int)::Bool
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return !isempty(z.parked)
     p = SimCore.get_zone_attribute(world, zone_id, "_parked", nothing)
     return p !== nothing && !isempty(p)
 end
 
 # An arrival that cannot enter a conveyor waits with its feeder; the source stays stalled meanwhile.
+function _hold_at_feeder!(world::SimWorld, zone::ZoneState, e::EntityArrival, t::Float64)
+    if record_first_entry_time!(world.entry_times, e.entity_id, t)
+        sys_zs = get_system_zone_stats_fast(world)
+        sys_zs !== nothing && record_arrival!(sys_zs)
+    end
+    push!(zone.feeder_wait, e)
+    return nothing
+end
+
 function _hold_at_feeder!(world::SimWorld, e::EntityArrival, t::Float64)
-    if !haskey(world.entry_times, e.entity_id)
-        world.entry_times[e.entity_id] = t
-        sys_zs = get(world.zone_stats, 0, nothing)
+    z = get_zone_or_nothing(world, e.zone_id)
+    if z !== nothing
+        return _hold_at_feeder!(world, z, e, t)
+    end
+    if record_first_entry_time!(world.entry_times, e.entity_id, t)
+        sys_zs = get_system_zone_stats_fast(world)
         sys_zs !== nothing && record_arrival!(sys_zs)
     end
     push!(_attr_list!(world, e.zone_id, "_feeder_wait", EntityArrival), e)
@@ -1348,21 +1606,25 @@ function _hold_at_feeder!(world::SimWorld, e::EntityArrival, t::Float64)
 end
 
 # Schedules the next held arrival for the moment the conveyor can take it.
-function _wake_feeder!(world::SimWorld, fel::FutureEventList, zone_id::Int, cfg::ZoneConfig, t::Float64)
-    held = SimCore.get_zone_attribute(world, zone_id, "_feeder_wait", nothing)
-    (held === nothing || isempty(held)) && return nothing
-    zone = world.zone_states[zone_id]
-    pending = SimCore.get_zone_attribute(world, zone_id, "_pending_arrivals", nothing)
-    pending_count = pending === nothing ? 0 : length(pending)
+function _wake_feeder!(world::SimWorld, fel::FutureEventList, zone_id::Int, zone::ZoneState, cfg::ZoneConfig, t::Float64)
+    held = zone.feeder_wait
+    isempty(held) && return nothing
+    pending_count = length(zone.pending_arrivals)
     zone.queue_length + zone.busy_servers + pending_count >= cfg.capacity && return nothing
     pending_count > 0 && return nothing
-    w = _inlet_clear_delay(world, zone_id, cfg, t)
+    w = _inlet_clear_delay(world, zone_id, zone, cfg, t)
     isfinite(w) || return nothing
     due = t + w
-    pending = Float64(SimCore.get_zone_attribute(world, zone_id, "_feeder_retry_at", -1.0))
-    t + 1e-12 < pending <= due + 1e-12 && return nothing
-    SimCore.set_zone_attribute!(world, zone_id, "_feeder_retry_at", due)
+    pending_retry = zone.feeder_retry_at
+    t + 1e-12 < pending_retry <= due + 1e-12 && return nothing
+    zone.feeder_retry_at = due
     schedule!(fel, SimCore.CustomUserEvent(zone_id, "", :_feeder_retry, due), due)
+    return nothing
+end
+
+@inline function _wake_feeder!(world::SimWorld, fel::FutureEventList, zone_id::Int, cfg::ZoneConfig, t::Float64)
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return _wake_feeder!(world, fel, zone_id, z, cfg, t)
     return nothing
 end
 
@@ -1382,7 +1644,8 @@ function _halt_belt!(world::SimWorld, fel::FutureEventList, zone_id::Int, t::Flo
 end
 
 function _resume_belt!(world::SimWorld, fel::FutureEventList, zone_id::Int, cfg::ZoneConfig, t::Float64)
-    spd  = max(0.001, Float64(SimCore.get_zone_attribute(world, zone_id, "_nominal_speed", cfg.nominal_speed)))
+    z = get_zone_or_nothing(world, zone_id)
+    spd  = max(0.001, z !== nothing ? z.nominal_speed : Float64(SimCore.get_zone_attribute(world, zone_id, "_nominal_speed", cfg.nominal_speed)))
     for (uid, k) in world.entity_kinematics
         (k.zone_id == zone_id && k.current_speed == 0.0 && k.exit_event_id == 0) || continue
         k.last_update_time = t
@@ -1393,7 +1656,17 @@ function _resume_belt!(world::SimWorld, fel::FutureEventList, zone_id::Int, cfg:
     return nothing
 end
 
-function _ensure_index_pulse!(world::SimWorld, fel::FutureEventList, zone_id::Int, cfg::ZoneConfig, t::Float64)
+function _ensure_index_pulse!(world::SimWorld, fel::FutureEventList, zone_id::Int, zone::ZoneState, cfg::ZoneConfig, t::Float64)
+    zone.index_pulse_active && return nothing
+    zone.index_pulse_active = true
+    iv = max(1e-4, zone.conveyor_index_interval)
+    schedule!(fel, SimCore.CustomUserEvent(zone_id, "", :_index_pulse, t + iv; interval=iv), t + iv)
+    return nothing
+end
+
+@inline function _ensure_index_pulse!(world::SimWorld, fel::FutureEventList, zone_id::Int, cfg::ZoneConfig, t::Float64)
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return _ensure_index_pulse!(world, fel, zone_id, z, cfg, t)
     Bool(SimCore.get_zone_attribute(world, zone_id, "_index_pulse_active", false)) && return nothing
     SimCore.set_zone_attribute!(world, zone_id, "_index_pulse_active", true)
     iv = max(1e-4, Float64(SimCore.get_zone_attribute(world, zone_id, "_conveyor_index_interval", cfg.conveyor_index_interval)))
@@ -1411,7 +1684,9 @@ end
 function _hold_outlet!(world::SimWorld, fel::FutureEventList, configs::Dict{Int, ZoneConfig},
                        entity_id::UInt64, zone_id::Int, cfg::ZoneConfig, cmode::Symbol,
                        wait::Float64, t::Float64)
-    if _is_conveyor_zone(world, zone_id, cfg)
+    z = get_zone_or_nothing(world, zone_id)
+    is_conv = z !== nothing ? z.is_conveyor : _is_conveyor_zone(world, zone_id, cfg)
+    if is_conv
         k = get(world.entity_kinematics, entity_id, nothing)
         if k !== nothing
             k.base_distance = k.path_length
@@ -1425,8 +1700,11 @@ function _hold_outlet!(world::SimWorld, fel::FutureEventList, configs::Dict{Int,
             _halt_belt!(world, fel, zone_id, t)
         end
     else
-        parked = _attr_list!(world, zone_id, "_parked", UInt64)
-        entity_id in parked || push!(parked, entity_id)
+        parked = z !== nothing ? z.parked : _attr_list!(world, zone_id, "_parked", UInt64)
+        if !(entity_id in parked)
+            push!(parked, entity_id)
+            world.total_parked_count += 1
+        end
     end
     _schedule_outlet_retry!(fel, zone_id, wait, t)
     return nothing
@@ -1440,9 +1718,12 @@ function _release_outlet!(world::SimWorld, fel::FutureEventList, configs::Dict{I
         _schedule_outlet_retry!(fel, zone_id, wait, t)
         return nothing
     end
-    if !_is_conveyor_zone(world, zone_id, cfg)
-        parked = SimCore.get_zone_attribute(world, zone_id, "_parked", nothing)
+    z = get_zone_or_nothing(world, zone_id)
+    is_conv = z !== nothing ? z.is_conveyor : _is_conveyor_zone(world, zone_id, cfg)
+    if !is_conv
+        parked = z !== nothing ? z.parked : SimCore.get_zone_attribute(world, zone_id, "_parked", nothing)
         if parked !== nothing && !isempty(parked)
+            world.total_parked_count = max(0, world.total_parked_count - length(parked))
             for uid in parked
                 schedule!(fel, ProcessComplete(uid, zone_id, t), t)
             end
@@ -1450,7 +1731,7 @@ function _release_outlet!(world::SimWorld, fel::FutureEventList, configs::Dict{I
         end
         return nothing
     end
-    cmode = SimCore.get_zone_attribute(world, zone_id, "_conveyor_mode", cfg.conveyor_mode)
+    cmode = z !== nothing ? z.conveyor_mode : SimCore.get_zone_attribute(world, zone_id, "_conveyor_mode", cfg.conveyor_mode)
     restarted = false
     if cmode === :accumulating
         restarted = any(k -> k.zone_id == zone_id && k.current_speed == 0.0, values(world.entity_kinematics))
@@ -1464,7 +1745,8 @@ function _release_outlet!(world::SimWorld, fel::FutureEventList, configs::Dict{I
             end
         end
         if any(k -> k.zone_id == zone_id, values(world.entity_kinematics))
-            restarted |= !Bool(SimCore.get_zone_attribute(world, zone_id, "_index_pulse_active", false))
+            idx_active = z !== nothing ? z.index_pulse_active : Bool(SimCore.get_zone_attribute(world, zone_id, "_index_pulse_active", false))
+            restarted |= !idx_active
             _ensure_index_pulse!(world, fel, zone_id, cfg, t)
         end
     else
@@ -1484,21 +1766,24 @@ function _recompute_accumulating_conveyor!(
     cfg::ZoneConfig,
     t::Float64
 )
+    z = get_zone_or_nothing(world, zone_id)
     spacing = _conveyor_spacing(world, zone_id, cfg)
-    plen  = Float64(SimCore.get_zone_attribute(world, zone_id, "_path_length", cfg.path_length))
-    spd   = max(0.001, Float64(SimCore.get_zone_attribute(world, zone_id, "_nominal_speed", cfg.nominal_speed)))
+    plen  = z !== nothing ? z.path_length : Float64(SimCore.get_zone_attribute(world, zone_id, "_path_length", cfg.path_length))
+    spd   = max(0.001, z !== nothing ? z.nominal_speed : Float64(SimCore.get_zone_attribute(world, zone_id, "_nominal_speed", cfg.nominal_speed)))
     wait = _outlet_wait(world, configs, zone_id, cfg, t)
     blocked_out = wait > 0.0
 
-    # Collect all items currently on this conveyor
-    items = Tuple{UInt64, SimCore.EntityKinematics, Float64}[]
+    # Collect all items currently on this conveyor into ZoneState.conveyor_scratch (zero alloc in steady state)
+    items = z !== nothing ? empty!(z.conveyor_scratch) : Tuple{UInt64, SimCore.EntityKinematics, Float64}[]
     for (uid, k) in world.entity_kinematics
         if k.zone_id == zone_id
             d_now = SimCore.kinematics_distance(k, t)
             push!(items, (uid, k, d_now))
         end
     end
-    isempty(items) && return nothing
+    if isempty(items)
+        return nothing
+    end
 
     # Sort from front (closest to outlet, highest distance) to back (lowest distance)
     sort!(items, by = x -> (-x[3], x[1]))
@@ -1529,13 +1814,18 @@ function _recompute_accumulating_conveyor!(
     if isfinite(next_stop)
         # One pending check per belt: every product that is still moving re-arms it when it fires.
         due = t + next_stop
-        pending = Float64(SimCore.get_zone_attribute(world, zone_id, "_accum_check_at", -1.0))
+        pending = z !== nothing ? z.accum_check_at : Float64(SimCore.get_zone_attribute(world, zone_id, "_accum_check_at", -1.0))
         if !(t + 1e-12 < pending <= due + 1e-12)
-            SimCore.set_zone_attribute!(world, zone_id, "_accum_check_at", due)
+            if z !== nothing
+                z.accum_check_at = due
+            else
+                SimCore.set_zone_attribute!(world, zone_id, "_accum_check_at", due)
+            end
             schedule!(fel, SimCore.CustomUserEvent(zone_id, "", :_accum_check, due), due)
         end
     end
     blocked_out && _schedule_outlet_retry!(fel, zone_id, wait, t)
+    empty!(items)
     return nothing
 end
 
@@ -1548,11 +1838,12 @@ function _release_upstream!(
 )
     for (uzid, ucfg) in configs
         uzid == freed_zone_id && continue
-        dests, _ = _routing_dests(ucfg.routing)
-        (freed_zone_id in dests || _held_override_to(world, uzid, freed_zone_id)) || continue
-        if _is_conveyor_zone(world, uzid, ucfg) || _has_parked(world, uzid)
-            _release_outlet!(world, fel, configs, uzid, ucfg, t)
-        end
+        uzone = get_zone_or_nothing(world, uzid)
+        has_parked_u = uzone !== nothing ? !isempty(uzone.parked) : _has_parked(world, uzid)
+        is_conv_u = uzone !== nothing ? uzone.is_conveyor : _is_conveyor_zone(world, uzid, ucfg)
+        (is_conv_u || has_parked_u) || continue
+        (_routes_to(ucfg.routing, freed_zone_id) || _held_override_to(world, uzid, freed_zone_id)) || continue
+        _release_outlet!(world, fel, configs, uzid, ucfg, t)
     end
     return nothing
 end
@@ -1568,16 +1859,15 @@ function _try_pull_from_upstream_queues!(
     t::Float64
 )
     zone.busy_servers >= zone.num_servers && return nothing
-    pending = SimCore.get_zone_attribute(world, station_id, "_pending_arrivals", nothing)
-    pending_count = pending === nothing ? 0 : length(pending)
+    pending_count = length(zone.pending_arrivals)
     zone.queue_length + zone.busy_servers + pending_count >= cfg.capacity && return nothing
     # A belt is fed only through its inlet; pulling from a queue would skip admission and carry no position.
-    _is_conveyor_zone(world, station_id, cfg) && return nothing
+    zone.is_conveyor && return nothing
     pd = world.port_directory
     h = get(pd.zone_to_handle, station_id, SimCore.INVALID_HANDLE)
     !isvalid(h) && return nothing
 
-    imode = SimCore.get_zone_attribute(world, station_id, "_intake_mode", cfg.intake_mode)
+    imode = zone.intake_mode
     imode === :custom && return nothing   # handled by user's on_pull hook
 
     ctx = SimCore.HookContext(world, 0, station_id, get(pd.handle_to_name, h, ""), t; rng=rng, fel=fel, configs=configs)
@@ -1598,7 +1888,7 @@ function _try_pull_from_upstream_queues!(
         arr_t = ag !== nothing ? ag.arrival_time : t
         prio  = ag !== nothing ? ag.priority : 0
         world.des_agents[uid] = DESAgent(arr_t, station_id, prio, t)
-        st = _compute_service_duration!(world, rng, station_id, uid, cfg)
+        st = _compute_service_duration!(world, zone, rng, station_id, uid, cfg)
         schedule!(fel, ProcessComplete(uid, station_id, t + st), t + st)
     end
     return nothing
@@ -1614,26 +1904,29 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                    e::SimCore.CustomUserEvent, t::Float64;
                    pipeline::Union{Nothing,StatsPipeline}=nothing,
                    sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
-    if e.zone_id > 0 && haskey(world.zone_states, e.zone_id)
-        _update_time_averages!(world, world.zone_states[e.zone_id], e.zone_id, t; pipeline=pipeline)
+    z = e.zone_id > 0 ? get_zone_or_nothing(world, e.zone_id) : nothing
+    if z !== nothing
+        _update_time_averages!(world, z, e.zone_id, t; pipeline=pipeline)
     end
 
     if e.tag === :_accum_check && e.zone_id > 0 && haskey(configs, e.zone_id)
-        _recompute_accumulating_conveyor!(world, fel, configs, e.zone_id, configs[e.zone_id], t)
+        cfg = z !== nothing ? _get_zone_cfg(world, z, configs, e.zone_id) : configs[e.zone_id]
+        _recompute_accumulating_conveyor!(world, fel, configs, e.zone_id, cfg, t)
         return nothing
     elseif e.tag === :_index_pulse && e.zone_id > 0 && haskey(configs, e.zone_id)
-        cfg = configs[e.zone_id]
-        cmode = !isempty(world.zone_attributes) ?
-                SimCore.get_zone_attribute(world, e.zone_id, "_conveyor_mode", cfg.conveyor_mode) :
-                cfg.conveyor_mode
+        cfg = z !== nothing ? _get_zone_cfg(world, z, configs, e.zone_id) : configs[e.zone_id]
+        cmode = z !== nothing ? z.conveyor_mode : SimCore.get_zone_attribute(world, e.zone_id, "_conveyor_mode", cfg.conveyor_mode)
         if cmode === :indexing
             step = _conveyor_spacing(world, e.zone_id, cfg)
-            items = [(uid, k) for (uid, k) in world.entity_kinematics if k.zone_id == e.zone_id]
+            items = z !== nothing ? empty!(z.conveyor_scratch) : Tuple{UInt64, SimCore.EntityKinematics, Float64}[]
+            for (uid, k) in world.entity_kinematics
+                k.zone_id == e.zone_id && push!(items, (uid, k, 0.0))
+            end
             # Rigid bed: nothing advances while a product waits at a blocked outlet.
             held = any(it -> it[2].exit_event_id == 0 && SimCore.kinematics_distance(it[2], t) >= it[2].path_length - 1e-9, items)
             has_remaining = false
             if !held
-                for (uid, k) in items
+                for (uid, k, _) in items
                     k.exit_event_id != 0 && continue
                     new_d = min(k.path_length, SimCore.kinematics_distance(k, t) + step)
                     k.base_distance = new_d
@@ -1646,32 +1939,43 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                     end
                 end
             end
+            empty!(items)
             if has_remaining
-                iv = max(1e-4, Float64(SimCore.get_zone_attribute(world, e.zone_id, "_conveyor_index_interval", cfg.conveyor_index_interval)))
+                iv = max(1e-4, z !== nothing ? z.conveyor_index_interval : Float64(SimCore.get_zone_attribute(world, e.zone_id, "_conveyor_index_interval", cfg.conveyor_index_interval)))
                 schedule!(fel, SimCore.CustomUserEvent(e.zone_id, e.element_id, :_index_pulse, t + iv; interval=iv), t + iv)
+            else
+                if z !== nothing
+                    z.index_pulse_active = false
+                else
+                    SimCore.set_zone_attribute!(world, e.zone_id, "_index_pulse_active", false)
+                end
+            end
+        else
+            if z !== nothing
+                z.index_pulse_active = false
             else
                 SimCore.set_zone_attribute!(world, e.zone_id, "_index_pulse_active", false)
             end
-        else
-            SimCore.set_zone_attribute!(world, e.zone_id, "_index_pulse_active", false)
         end
         return nothing
     elseif e.tag === :_outlet_retry && e.zone_id > 0 && haskey(configs, e.zone_id)
-        _release_outlet!(world, fel, configs, e.zone_id, configs[e.zone_id], t)
+        cfg = z !== nothing ? _get_zone_cfg(world, z, configs, e.zone_id) : configs[e.zone_id]
+        _release_outlet!(world, fel, configs, e.zone_id, cfg, t)
         return nothing
     elseif e.tag === :_upstream_wake && e.zone_id > 0 && haskey(configs, e.zone_id)
+        cfg = z !== nothing ? _get_zone_cfg(world, z, configs, e.zone_id) : configs[e.zone_id]
         _release_upstream!(world, fel, configs, e.zone_id, t)
-        _wake_feeder!(world, fel, e.zone_id, configs[e.zone_id], t)
+        _wake_feeder!(world, fel, e.zone_id, cfg, t)
         return nothing
     elseif e.tag === :_feeder_retry && e.zone_id > 0 && haskey(configs, e.zone_id)
-        fcfg = configs[e.zone_id]
-        held = SimCore.get_zone_attribute(world, e.zone_id, "_feeder_wait", nothing)
+        fcfg = z !== nothing ? _get_zone_cfg(world, z, configs, e.zone_id) : configs[e.zone_id]
+        held = z !== nothing ? z.feeder_wait : SimCore.get_zone_attribute(world, e.zone_id, "_feeder_wait", nothing)
         if held !== nothing && !isempty(held)
-            fzone = world.zone_states[e.zone_id]
-            if fzone.queue_length + fzone.busy_servers < fcfg.capacity && _inlet_clear_delay(world, e.zone_id, fcfg, t) == 0.0
+            fzone = z !== nothing ? z : get_zone(world, e.zone_id)
+            if fzone.queue_length + fzone.busy_servers < fcfg.capacity && _inlet_clear_delay(world, e.zone_id, fzone, fcfg, t) == 0.0
                 dispatch!(world, fel, configs, rng, popfirst!(held), t; pipeline=pipeline, sync_bufs=sync_bufs)
             else
-                _wake_feeder!(world, fel, e.zone_id, fcfg, t)
+                _wake_feeder!(world, fel, e.zone_id, fzone, fcfg, t)
             end
         end
         return nothing
@@ -1699,6 +2003,77 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
         end
     end
     return nothing
+end
+
+"""
+    dispatch_packed!(world, fel, configs, rng, pe::PackedEvent, t; pipeline=nothing, sync_bufs=nothing)
+
+Direct tag-switched dispatch from an `isbits` `PackedEvent`, avoiding heap boxing and
+dynamic multiple dispatch (`jl_apply_generic`) in `sim_loop!` and `ConservativePDESEngine`.
+Custom `SimEvent` subtypes fall back cleanly via `_load_ext_event`.
+"""
+@inline function dispatch_packed!(
+    world::SimWorld,
+    fel::FutureEventList,
+    configs::Dict{Int, ZoneConfig},
+    rng::AbstractRNG,
+    pe::PackedEvent,
+    t::Float64;
+    pipeline::Union{Nothing, StatsPipeline} = nothing,
+    sync_bufs::Union{Nothing, HybridSyncBuffers} = nothing,
+)
+    k = pe.kind
+    if k === EV_ENTITY_ARRIVAL
+        ev = EntityArrival(pe.entity_id, Int(pe.zone_id), pe.time, Int(pe.priority), (pe.flags & 0x01) != 0x00)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_PROCESS_COMPLETE
+        ev = ProcessComplete(pe.entity_id, Int(pe.zone_id), pe.time)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_TRANSFER_OUT
+        ev = TransferOut(pe.entity_id, Int(pe.zone_id), pe.time)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_RESOURCE_FAILURE
+        ev = ResourceFailure(Int(pe.zone_id), Float32(pe.aux_float), pe.time)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_SCHEDULED_CHANGE
+        sid = pe.sym_id
+        zid = Int(pe.zone_id)
+        if sid == UInt32(1)
+            return dispatch!(world, fel, configs, rng, ScheduledChange{:Repair}(zid, pe.time), t; pipeline=pipeline, sync_bufs=sync_bufs)
+        elseif sid == UInt32(2)
+            return dispatch!(world, fel, configs, rng, ScheduledChange{:DetectorTrip}(zid, pe.time), t; pipeline=pipeline, sync_bufs=sync_bufs)
+        elseif sid == UInt32(3)
+            return dispatch!(world, fel, configs, rng, ScheduledChange{:OpenDoor}(zid, pe.time), t; pipeline=pipeline, sync_bufs=sync_bufs)
+        elseif sid == UInt32(4)
+            return dispatch!(world, fel, configs, rng, ScheduledChange{:StartFan}(zid, pe.time), t; pipeline=pipeline, sync_bufs=sync_bufs)
+        else
+            return dispatch!(world, fel, configs, rng, ScheduledChange{event_symbol(sid)}(zid, pe.time), t; pipeline=pipeline, sync_bufs=sync_bufs)
+        end
+    elseif k === EV_NULL
+        return nothing
+    elseif k === EV_LOADING_START
+        ev = LoadingStart(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time, pe.aux_float)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_LOADING_COMPLETE
+        ev = LoadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_UNLOADING_START
+        ev = UnloadingStart(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time, pe.aux_float)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_UNLOADING_COMPLETE
+        ev = UnloadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    elseif k === EV_CUSTOM_USER
+        ev = if (pe.flags & 0x02) != 0x00
+            SimCore._load_ext_event(pe.secondary_id)::CustomUserEvent
+        else
+            CustomUserEvent(Int(pe.zone_id), "", event_symbol(pe.sym_id), pe.time, nothing, pe.aux_float, nothing)
+        end
+        return dispatch!(world, fel, configs, rng, ev, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    else
+        ext = SimCore._load_ext_event(pe.secondary_id)
+        return dispatch!(world, fel, configs, rng, ext, t; pipeline=pipeline, sync_bufs=sync_bufs)
+    end
 end
 
 """
@@ -1746,7 +2121,7 @@ function apply_hook_commands!(
             if uid > 0 && zid > 0 && haskey(configs, zid)
                 # Cancel any existing ProcessComplete for (uid, zid) in FEL
                 for (cev, _) in fel.queue
-                    if cev.inner isa ProcessComplete && cev.inner.entity_id == uid && cev.inner.station_id == zid
+                    if cev.packed.kind === EV_PROCESS_COMPLETE && cev.packed.entity_id == uid && Int(cev.packed.zone_id) == zid
                         cancel!(fel, cev.id)
                     end
                 end
@@ -1781,7 +2156,7 @@ function apply_hook_commands!(
             zid = Int(cmd.int_arg)
             if uid > 0 && zid > 0
                 for (cev, _) in fel.queue
-                    if cev.inner isa ProcessComplete && cev.inner.entity_id == uid && cev.inner.station_id == zid
+                    if cev.packed.kind === EV_PROCESS_COMPLETE && cev.packed.entity_id == uid && Int(cev.packed.zone_id) == zid
                         cancel!(fel, cev.id)
                     end
                 end
@@ -1905,7 +2280,7 @@ function apply_hook_commands!(
                 end
             end
             for (cev, _) in fel.queue
-                if (cev.inner isa ProcessComplete || cev.inner isa EntityArrival) && cev.inner.entity_id == uid
+                if (cev.packed.kind === EV_PROCESS_COMPLETE || cev.packed.kind === EV_ENTITY_ARRIVAL) && cev.packed.entity_id == uid
                     cancel!(fel, cev.id)
                 end
             end
@@ -1975,6 +2350,20 @@ function apply_hook_commands!(
             if zid > 0 && haskey(configs, zid)
                 resume_zone!(world, fel, configs, zid, t)
             end
+
+        elseif op in (SimCore.OP_SET_FIRE_HRR, SimCore.OP_EXTINGUISH_FIRE,
+                      SimCore.OP_SET_VENT_FLOW, SimCore.OP_OPEN_VENT,
+                      SimCore.OP_CLOSE_VENT, SimCore.OP_ACTIVATE_SUPPRESSION)
+            tid = Int(cmd.target_id)
+            pd = world.port_directory
+            h1 = SimCore.EntityHandle(Int32(tid), UInt8(1))
+            target_sym = if haskey(pd.handle_to_name, h1)
+                Symbol(pd.handle_to_name[h1])
+            else
+                h3 = SimCore.EntityHandle(Int32(tid), UInt8(3))
+                haskey(pd.handle_to_name, h3) ? Symbol(pd.handle_to_name[h3]) : Symbol("entity_", tid)
+            end
+            push!(world.fluid_commands, SimCore.FluidCommand(op, target_sym, tid, cmd.float_arg, t))
         end
     end
     empty!(ctx.commands)

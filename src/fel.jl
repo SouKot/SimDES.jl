@@ -142,6 +142,139 @@ end
 end
 
 """
+    ZoneSeqTable <: AbstractDict{Int32, UInt64}
+
+O(1) vector-backed monotonic per-zone sequence table for positive zone IDs with
+a secondary `Dict` fallback for non-positive sentinel zone IDs (e.g. `0`).
+Preserves full `AbstractDict{Int32, UInt64}` API compatibility (`empty!`, `get`,
+`setindex!`, `iterate`).
+"""
+mutable struct ZoneSeqTable <: AbstractDict{Int32, UInt64}
+    vec   :: Vector{UInt64}
+    extra :: Dict{Int32, UInt64}
+end
+
+ZoneSeqTable() = ZoneSeqTable(zeros(UInt64, 64), Dict{Int32, UInt64}())
+
+function Base.empty!(t::ZoneSeqTable)
+    fill!(t.vec, UInt64(0))
+    empty!(t.extra)
+    return t
+end
+
+@inline function Base.get(t::ZoneSeqTable, k::Integer, default)
+    k32 = Int32(k)
+    if k32 > Int32(0)
+        idx = Int(k32)
+        v = t.vec
+        if idx <= length(v)
+            val = @inbounds v[idx]
+            val != UInt64(0) && return val
+        end
+        return default
+    end
+    return get(t.extra, k32, default)
+end
+
+@inline Base.get(t::ZoneSeqTable, k, default) = default
+
+@inline function Base.getindex(t::ZoneSeqTable, k::Integer)::UInt64
+    k32 = Int32(k)
+    if k32 > Int32(0)
+        idx = Int(k32)
+        v = t.vec
+        if idx <= length(v)
+            val = @inbounds v[idx]
+            val != UInt64(0) && return val
+        end
+        throw(KeyError(k))
+    end
+    return t.extra[k32]
+end
+
+@inline function Base.haskey(t::ZoneSeqTable, k::Integer)::Bool
+    k32 = Int32(k)
+    if k32 > Int32(0)
+        idx = Int(k32)
+        return idx <= length(t.vec) && (@inbounds t.vec[idx] != UInt64(0))
+    end
+    return haskey(t.extra, k32)
+end
+
+function Base.setindex!(t::ZoneSeqTable, v::Integer, k::Integer)
+    k32 = Int32(k)
+    v64 = UInt64(v)
+    if k32 > Int32(0)
+        idx = Int(k32)
+        if idx > length(t.vec)
+            old_len = length(t.vec)
+            new_len = max(idx, old_len * 2)
+            resize!(t.vec, new_len)
+            @inbounds for i in (old_len + 1):new_len
+                t.vec[i] = UInt64(0)
+            end
+        end
+        @inbounds t.vec[idx] = v64
+        return t
+    end
+    t.extra[k32] = v64
+    return t
+end
+
+function Base.length(t::ZoneSeqTable)::Int
+    c = length(t.extra)
+    @inbounds for v in t.vec
+        v != UInt64(0) && (c += 1)
+    end
+    return c
+end
+
+function Base.iterate(t::ZoneSeqTable, state = (1, 1, nothing))
+    phase, idx, es = state
+    if phase == 1
+        v = t.vec
+        n = length(v)
+        @inbounds while idx <= n
+            val = v[idx]
+            if val != UInt64(0)
+                return (Pair{Int32, UInt64}(Int32(idx), val), (1, idx + 1, nothing))
+            end
+            idx += 1
+        end
+        res = iterate(t.extra)
+        res === nothing && return nothing
+        return (res[1], (2, 0, res[2]))
+    else
+        res = iterate(t.extra, es)
+        res === nothing && return nothing
+        return (res[1], (2, 0, res[2]))
+    end
+end
+
+@inline function _next_zone_seq!(t::ZoneSeqTable, orig_z::Int32)::UInt64
+    if orig_z > Int32(0)
+        idx = Int(orig_z)
+        v = t.vec
+        if idx <= length(v)
+            seq = (@inbounds v[idx]) + UInt64(1)
+            @inbounds v[idx] = seq
+            return seq
+        end
+        old_len = length(v)
+        new_len = max(idx, old_len * 2)
+        resize!(v, new_len)
+        @inbounds for i in (old_len + 1):new_len
+            v[i] = UInt64(0)
+        end
+        @inbounds v[idx] = UInt64(1)
+        return UInt64(1)
+    end
+    seq = get(t.extra, orig_z, UInt64(0)) + UInt64(1)
+    t.extra[orig_z] = seq
+    return seq
+end
+
+"""
     FutureEventList
 
 Thread-local (serial) or per-SubModel (PDES) priority queue of simulation events.
@@ -158,29 +291,52 @@ mutable struct FutureEventList
     cancelled          :: Set{UInt64}
     deterministic_mode :: Bool
     active_origin_zone :: Int32
-    zone_seqs          :: Dict{Int32, UInt64}
+    zone_seqs          :: ZoneSeqTable
     owned_zones        :: Union{Nothing, Set{Int}}
+    owned_zones_mask   :: Vector{Bool}
     staged_outbox      :: Vector{HeapNode}
     next_local_id      :: UInt64
 end
 
+function _rebuild_owned_zones_mask!(fel::FutureEventList)
+    oz = fel.owned_zones
+    if oz === nothing || isempty(oz)
+        empty!(fel.owned_zones_mask)
+        return fel.owned_zones_mask
+    end
+    max_z = 0
+    for z in oz
+        z > max_z && (max_z = z)
+    end
+    resize!(fel.owned_zones_mask, max_z)
+    fill!(fel.owned_zones_mask, false)
+    for z in oz
+        z > 0 && (@inbounds fel.owned_zones_mask[z] = true)
+    end
+    return fel.owned_zones_mask
+end
+
 function FutureEventList(; deterministic_mode::Bool = false, owned_zones::Union{Nothing, Set{Int}} = nothing)
-    return FutureEventList(
+    fel = FutureEventList(
         FlatBinaryMinHeap(),
         Set{UInt64}(),
         deterministic_mode,
         Int32(0),
-        Dict{Int32, UInt64}(),
+        ZoneSeqTable(),
         owned_zones,
+        Bool[],
         HeapNode[],
         UInt64(0),
     )
+    _rebuild_owned_zones_mask!(fel)
+    return fel
 end
 
 @inline function _fel_target_zone(ev::SimEvent)::Int
     ev isa TransferOut && return ev.dest_zone
     return Int(default_event_zone(ev))
 end
+@inline _fel_target_zone(pe::PackedEvent)::Int = Int(pe.zone_id)
 
 """
     cancel!(fel, id) -> nothing
@@ -191,65 +347,104 @@ encounters it in the FEL, the event will be silently skipped.
 cancel!(fel::FutureEventList, id::UInt64) = (push!(fel.cancelled, id); nothing)
 
 """
+    schedule_packed!(fel, pe::PackedEvent, t; priority_eps=0, source_zone=0, seq=0) -> UInt64
+
+Insert a `PackedEvent` directly into `fel` without boxing an abstract `SimEvent` reference,
+populating total-order `EventKey(to_picoseconds(t), priority_eps, source_zone, seq)` and
+returning the event ID.
+"""
+@inline function schedule_packed!(
+    fel::FutureEventList,
+    pe::PackedEvent,
+    t::Real;
+    priority_eps::Integer = Int32(0),
+    source_zone::Integer  = Int32(0),
+    seq::UInt64           = UInt64(0),
+    t_ps::Int64           = typemin(Int64),
+)::UInt64
+    tf = Float64(t)
+    actual_ps = t_ps == typemin(Int64) ? to_picoseconds(tf) : t_ps
+    local_id = (fel.next_local_id += UInt64(1))
+    if fel.deterministic_mode && priority_eps == 0 && source_zone == 0 && seq == UInt64(0)
+        p_eps = default_event_priority_eps(pe)
+        orig_z = fel.active_origin_zone != Int32(0) ? fel.active_origin_zone : default_event_zone(pe)
+        z_seq = _next_zone_seq!(fel.zone_seqs, orig_z)
+        ev_id = ((UInt64(orig_z & Int32(0xFFFF))) << 44) | (z_seq & UInt64(0x00000FFFFFFFFFFF))
+        cev = CancellableEvent(ev_id, pe, tf)
+        key = EventKey(actual_ps, p_eps, orig_z, z_seq)
+    else
+        ev_seq = seq == UInt64(0) ? local_id : seq
+        cev = CancellableEvent(local_id, pe, tf)
+        key = EventKey(actual_ps, Int32(priority_eps), Int32(source_zone), ev_seq)
+    end
+
+    if fel.owned_zones !== nothing
+        tz = _fel_target_zone(pe)
+        if tz > 0
+            mask = fel.owned_zones_mask
+            in_owned = tz <= length(mask) ? (@inbounds mask[tz]) : (tz in fel.owned_zones)
+            if !in_owned
+                push!(fel.staged_outbox, HeapNode(key, cev, tf))
+                return cev.id
+            end
+        end
+    end
+
+    push_node!(fel.queue, key, cev, tf)
+    return cev.id
+end
+
+"""
     schedule!(fel, event, t; priority_eps=0, source_zone=0, seq=0) -> UInt64
 
-Wrap `event` in a `CancellableEvent` with auto-assigned ID, insert into the FEL
+Pack `event` into an `isbits` `CancellableEvent` with auto-assigned ID, insert into the FEL
 with total-order `EventKey(to_picoseconds(t), priority_eps, source_zone, seq)`,
 and return the event ID.
 """
 @inline function schedule!(
     fel::FutureEventList,
     event::SimEvent,
-    t::Float64;
+    t::Real;
     priority_eps::Integer = Int32(0),
     source_zone::Integer  = Int32(0),
     seq::UInt64           = UInt64(0),
 )::UInt64
-    local_id = (fel.next_local_id += UInt64(1))
-    if fel.deterministic_mode && priority_eps == 0 && source_zone == 0 && seq == UInt64(0)
-        p_eps = default_event_priority_eps(event)
-        orig_z = fel.active_origin_zone != Int32(0) ? fel.active_origin_zone : default_event_zone(event)
-        z_seq = get(fel.zone_seqs, orig_z, UInt64(0)) + UInt64(1)
-        fel.zone_seqs[orig_z] = z_seq
-        ev_id = ((UInt64(orig_z & Int32(0xFFFF))) << 44) | (z_seq & UInt64(0x00000FFFFFFFFFFF))
-        cev = CancellableEvent(ev_id, event, t)
-        key = EventKey(to_picoseconds(t), p_eps, orig_z, z_seq)
-    else
-        ev_seq = seq == UInt64(0) ? local_id : seq
-        cev = CancellableEvent(local_id, event, t)
-        key = EventKey(to_picoseconds(t), Int32(priority_eps), Int32(source_zone), ev_seq)
-    end
-
-    if fel.owned_zones !== nothing
-        tz = _fel_target_zone(event)
-        if tz > 0 && !(tz in fel.owned_zones)
-            push!(fel.staged_outbox, HeapNode(key, cev, t))
-            return cev.id
-        end
-    end
-
-    push_node!(fel.queue, key, cev, t)
-    return cev.id
+    return schedule_packed!(
+        fel, pack_event(event), Float64(t);
+        priority_eps = priority_eps,
+        source_zone  = source_zone,
+        seq          = seq,
+    )
 end
 
 """
     schedule_key!(fel, event, key, t = from_picoseconds(key.t_ps)) -> UInt64
 
-Insert `event` into `fel` using an explicit pre-constructed `EventKey`.
+Insert `event` (or `PackedEvent`) into `fel` using an explicit pre-constructed `EventKey`.
 """
 @inline function schedule_key!(
     fel::FutureEventList,
-    event::SimEvent,
+    pe::PackedEvent,
     key::EventKey,
-    t::Float64 = from_picoseconds(key.t_ps),
+    t::Real = from_picoseconds(key.t_ps),
 )::UInt64
+    tf = Float64(t)
     ev_id = ((UInt64(key.source_zone & Int32(0xFFFF))) << 44) | (key.seq & UInt64(0x00000FFFFFFFFFFF))
     if ev_id == UInt64(0)
         ev_id = (fel.next_local_id += UInt64(1))
     end
-    cev = CancellableEvent(ev_id, event, t)
-    push_node!(fel.queue, key, cev, t)
+    cev = CancellableEvent(ev_id, pe, tf)
+    push_node!(fel.queue, key, cev, tf)
     return cev.id
+end
+
+@inline function schedule_key!(
+    fel::FutureEventList,
+    event::SimEvent,
+    key::EventKey,
+    t::Real = from_picoseconds(key.t_ps),
+)::UInt64
+    return schedule_key!(fel, pack_event(event), key, Float64(t))
 end
 
 """

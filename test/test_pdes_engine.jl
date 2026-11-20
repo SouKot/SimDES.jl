@@ -246,4 +246,102 @@ using SimDES
         end
     end
 
+    @testset "Phase 2D: PersistentPDESWorkerPool, ZoneSeqTable & Spin-Barrier Zero-Alloc" begin
+        # 1. ZoneSeqTable AbstractDict & >64 zone resize compatibility
+        fel_seq = FutureEventList(deterministic_mode = true)
+        zt = fel_seq.zone_seqs
+        @test isempty(zt)
+        @test SimDES._next_zone_seq!(zt, Int32(1)) == UInt64(1)
+        @test SimDES._next_zone_seq!(zt, Int32(1)) == UInt64(2)
+        @test SimDES._next_zone_seq!(zt, Int32(150)) == UInt64(1)   # auto-grows past 64
+        @test SimDES._next_zone_seq!(zt, Int32(0)) == UInt64(1)     # fallback dict for non-positive sentinel
+        @test zt[Int32(1)] == UInt64(2)
+        @test zt[Int32(150)] == UInt64(1)
+        @test zt[Int32(0)] == UInt64(1)
+        @test haskey(zt, Int32(150))
+        @test !haskey(zt, Int32(99))
+        @test length(zt) == 3
+        pairs_collected = Dict(k => v for (k, v) in zt)
+        @test pairs_collected == Dict(Int32(1) => UInt64(2), Int32(150) => UInt64(1), Int32(0) => UInt64(1))
+        empty!(zt)
+        @test length(zt) == 0
+
+        # 2. Zero-alloc propagate_promises! reuse
+        g_prop = SubModelDependencyGraph(4)
+        add_submodel_dependency!(g_prop, 1, 2, 0.2)
+        add_submodel_dependency!(g_prop, 2, 3, 0.2)
+        add_submodel_dependency!(g_prop, 3, 4, 0.2)
+        ln_vec = Int64[1_000_000_000, typemax(Int64), typemax(Int64), typemax(Int64)]
+        run_prop(g, v) = (propagate_promises!(g, v); nothing)
+        run_prop(g_prop, ln_vec)
+        @test @allocated(run_prop(g_prop, ln_vec)) == 0
+
+        # 3. PersistentPDESWorkerPool execution + 0-alloc compiled step + thread determinism
+        function _build_2d_tandem(; nw::Int)
+            w = SimWorld(seed = 20262, use_zone_rngs = true, use_partitioned_entity_ids = true)
+            c1 = ZoneConfig(id=1, num_servers=2, service_dist=exponential_service(5.0), routing=FixedRoute(2), arrival_rate=3.5)
+            c2 = ZoneConfig(id=2, num_servers=2, service_dist=exponential_service(5.0), routing=FixedRoute(3))
+            c3 = ZoneConfig(id=3, num_servers=2, service_dist=exponential_service(5.0), routing=FixedRoute(4))
+            c4 = ZoneConfig(id=4, num_servers=2, service_dist=exponential_service(5.0), routing=ExitSystem())
+            cfgs = Dict(1 => c1, 2 => c2, 3 => c3, 4 => c4)
+            build_world!(w, c1, c2, c3, c4)
+            w.stats.warmup_complete = true
+            for z in 1:4; w.zone_stats[z].warmup_complete = true; end
+            s0 = SimStats(); s0.warmup_complete = true; w.zone_stats[0] = s0
+            for (u, v) in ((1,2),(2,3),(3,4)); set_wire_delay!(w, u, v, 0.2); end
+            fel = FutureEventList(deterministic_mode = true)
+            t1 = rand(get_zone_rng(w, 1), Exponential(1.0 / 3.5))
+            schedule!(fel, EntityArrival(new_entity_id!(w, 1), 1, t1), t1)
+            eng = ConservativePDESEngine(w, cfgs, [[1], [2], [3], [4]]; initial_fel = fel, n_workers = nw, force_parallel = nw > 1)
+            return w, cfgs, eng
+        end
+        function _step_2d(eng, w, cfgs, t0, t1, dt)
+            t = t0
+            while t < t1
+                t = min(t1, t + dt)
+                step_des_engine_until!(eng, w, cfgs, t)
+            end
+        end
+
+        w1, c1, e1 = _build_2d_tandem(nw = 1)
+        _step_2d(e1, w1, c1, 0.0, 200.0, 20.0)
+
+        w4, c4, e4 = _build_2d_tandem(nw = min(4, Threads.nthreads()))
+        _step_2d(e4, w4, c4, 0.0, 100.0, 20.0)
+        @test @allocated(_step_2d(e4, w4, c4, 100.0, 120.0, 20.0)) == 0
+        _step_2d(e4, w4, c4, 120.0, 200.0, 20.0)
+
+        @test w1.stats.total_arrivals == w4.stats.total_arrivals
+        @test w1.stats.total_departures == w4.stats.total_departures
+        @test e1.total_events == e4.total_events
+        if Threads.nthreads() >= 2
+            pool = get_pdes_worker_pool()
+            @test length(pool.slots) >= 1
+            @test sum(s.windows_run for s in pool.slots) > 0
+            @test pool.step_state[] == 0
+        end
+
+        # 4. Worker exception propagation cleanly unlocks PersistentPDESWorkerPool
+        if Threads.nthreads() >= 2
+            w_err = SimWorld(seed = 99, use_zone_rngs = true, use_partitioned_entity_ids = true)
+            ce1 = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(0.1), routing=FixedRoute(2), arrival_rate=2.0)
+            ce2 = ZoneConfig(id=2, num_servers=1, service_dist=deterministic_service(0.1),
+                             routing=DynamicPolicyRoute([3], (args...) -> error("intentional worker test failure")))
+            ce3 = ZoneConfig(id=3, num_servers=1, service_dist=deterministic_service(0.1), routing=ExitSystem())
+            cfgs_err = Dict(1 => ce1, 2 => ce2, 3 => ce3)
+            build_world!(w_err, ce1, ce2, ce3)
+            set_wire_delay!(w_err, 1, 2, 0.5)
+            set_wire_delay!(w_err, 2, 3, 0.5)
+            fel_err = FutureEventList(deterministic_mode = true)
+            schedule!(fel_err, EntityArrival(new_entity_id!(w_err, 1), 1, 0.1), 0.1)
+            schedule!(fel_err, EntityArrival(new_entity_id!(w_err, 2), 2, 0.1), 0.1)
+            eng_err = ConservativePDESEngine(w_err, cfgs_err, [[1], [2], [3]]; initial_fel = fel_err, n_workers = 2, force_parallel = true)
+            @test_throws Exception step_des_engine_until!(eng_err, w_err, cfgs_err, 5.0)
+            pool = get_pdes_worker_pool()
+            @test pool.step_state[] == 0
+            @test trylock(pool.lock)
+            unlock(pool.lock)
+        end
+    end
+
 end

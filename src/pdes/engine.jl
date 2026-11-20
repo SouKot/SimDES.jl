@@ -27,6 +27,12 @@ end
 Retrieve the configured wire delay (in seconds) on `from_zone -> to_zone`, or `0.0` if none.
 """
 @inline function get_wire_delay(world::SimWorld, from_zone::Int, to_zone::Int)::Float64
+    z = get_zone_or_nothing(world, from_zone)
+    if z !== nothing
+        isempty(z.wire_delays) && return 0.0
+        z.single_wire_to == to_zone && return z.single_wire_delay
+        return max(0.0, get(z.wire_delays, to_zone, 0.0))
+    end
     isempty(world.zone_attributes) && return 0.0
     return max(0.0, Float64(SimCore.get_zone_attribute(world, from_zone, "_wire_delay_to_$(to_zone)", 0.0)))
 end
@@ -71,6 +77,7 @@ mutable struct SubModelPartition
     safe_horizon_ps  :: Int64
     events_in_window :: Int
     total_executed   :: Int64
+    pos_stat_count   :: Int
     # 64-byte padding fields to prevent false sharing across CPU cores
     _pad1            :: Int64
     _pad2            :: Int64
@@ -91,19 +98,41 @@ function _build_submodel_world(master_world::SimWorld, zone_ids::Vector{Int})::S
         z0 = SimStats()
         z0.warmup_complete = master_world.zone_stats[0].warmup_complete
         sm_world.zone_stats[0] = z0
+        sm_world.system_zone_stats = z0
     end
 
     zone_set = Set{Int}(zone_ids)
     for zid in zone_ids
-        if haskey(master_world.zone_states, zid)
-            sm_world.zone_states[zid] = master_world.zone_states[zid]
+        if zid > 0
+            SimCore._ensure_zone_vec_capacity!(sm_world, zid)
         end
-        if haskey(master_world.zone_stats, zid)
-            sm_world.zone_stats[zid] = master_world.zone_stats[zid]
+        mz = get_zone_or_nothing(master_world, zid)
+        if mz !== nothing
+            sm_world.zone_states[zid] = mz
+            zid > 0 && (@inbounds sm_world.zone_states_vec[zid] = mz)
+            sm_world.has_conveyor_zones |= (mz.is_conveyor || mz.conveyor_mode !== :free_flow)
+            sm_world.total_parked_count += length(mz.parked)
         end
-        sm_world.zone_rngs[zid] = get_zone_rng(master_world, zid)
-        sm_world.zone_event_seqs[zid] = get(master_world.zone_event_seqs, zid, UInt64(0))
-        sm_world.zone_entity_seqs[zid] = get(master_world.zone_entity_seqs, zid, UInt64(0))
+        mzs = get_zone_stats_fast(master_world, zid)
+        if mzs !== nothing
+            sm_world.zone_stats[zid] = mzs
+            zid > 0 && (@inbounds sm_world.zone_stats_vec[zid] = mzs)
+        end
+        rng = get_zone_rng(master_world, zid)
+        sm_world.zone_rngs[zid] = rng
+        zid > 0 && (@inbounds sm_world.zone_rngs_vec[zid] = rng)
+        ev_seq = zid > 0 && zid <= length(master_world.zone_event_seqs_vec) ?
+                 (@inbounds master_world.zone_event_seqs_vec[zid]) :
+                 get(master_world.zone_event_seqs, zid, UInt64(0))
+        ent_seq = zid > 0 && zid <= length(master_world.zone_entity_seqs_vec) ?
+                  (@inbounds master_world.zone_entity_seqs_vec[zid]) :
+                  get(master_world.zone_entity_seqs, zid, UInt64(0))
+        sm_world.zone_event_seqs[zid] = ev_seq
+        sm_world.zone_entity_seqs[zid] = ent_seq
+        if zid > 0
+            @inbounds sm_world.zone_event_seqs_vec[zid] = ev_seq
+            @inbounds sm_world.zone_entity_seqs_vec[zid] = ent_seq
+        end
         if haskey(master_world.zone_attributes, zid)
             sm_world.zone_attributes[zid] = copy(master_world.zone_attributes[zid])
         end
@@ -137,22 +166,24 @@ Multi-SubModel Conservative Parallel DES engine with per-dependency promise hori
 two-phase `CrossSubModelSyncEvent` handoffs, and adaptive EWMA event-density gating.
 """
 mutable struct ConservativePDESEngine <: AbstractDESEngine
-    submodels           :: Vector{SubModelPartition}
-    zone_to_submodel    :: Dict{Int, Int}
-    dep_graph           :: SubModelDependencyGraph
-    n_workers           :: Int
-    min_window_events   :: Int
-    use_parallel_mode   :: Bool
-    force_parallel      :: Bool
-    ewma_events_per_win :: Float64
-    total_windows       :: Int64
-    total_events        :: Int64
-    parallel_windows    :: Int64
-    serial_windows      :: Int64
-    mode_switches       :: Int64
-    active_workers_last :: Int
-    local_next_buf      :: Vector{Int64}
-    active_sm_buf       :: Vector{Int}
+    submodels            :: Vector{SubModelPartition}
+    zone_to_submodel     :: Dict{Int, Int}
+    zone_to_submodel_vec :: Vector{Int}
+    master_pos_stats     :: Int
+    dep_graph            :: SubModelDependencyGraph
+    n_workers            :: Int
+    min_window_events    :: Int
+    use_parallel_mode    :: Bool
+    force_parallel       :: Bool
+    ewma_events_per_win  :: Float64
+    total_windows        :: Int64
+    total_events         :: Int64
+    parallel_windows     :: Int64
+    serial_windows       :: Int64
+    mode_switches        :: Int64
+    active_workers_last  :: Int
+    local_next_buf       :: Vector{Int64}
+    active_sm_buf        :: Vector{Int}
 end
 
 """
@@ -192,10 +223,16 @@ function ConservativePDESEngine(
     end
 
     zone_to_sm = Dict{Int, Int}()
+    max_zid = 0
     for (sm_id, zids) in enumerate(submodel_zones)
         for zid in zids
             zone_to_sm[zid] = sm_id
+            zid > max_zid && (max_zid = zid)
         end
+    end
+    zone_to_sm_vec = zeros(Int, max_zid)
+    for (zid, sm_id) in zone_to_sm
+        zid > 0 && (@inbounds zone_to_sm_vec[zid] = sm_id)
     end
 
     # Build or validate SubModelDependencyGraph
@@ -236,6 +273,7 @@ function ConservativePDESEngine(
         owned = K == 1 ? nothing : zset
         sm_fel = FutureEventList(deterministic_mode = true, owned_zones = owned)
         sm_rng = Xoshiro(hash(world.master_seed, UInt64(0x9E3779B97F4A7C15) ⊻ UInt64(sm_id)))
+        pos_cnt = count(zk -> zk > 0, keys(sm_world.zone_stats))
         submodels[sm_id] = SubModelPartition(
             sm_id,
             zids,
@@ -248,6 +286,7 @@ function ConservativePDESEngine(
             Int64(0),
             0,
             Int64(0),
+            pos_cnt,
             0, 0, 0, 0,
         )
     end
@@ -273,10 +312,11 @@ function ConservativePDESEngine(
         sort!(init_nodes, by = n -> n.key)
         for n in init_nodes
             n.event.id in initial_fel.cancelled && continue
-            tz = _event_target_zone(n.event.inner)
+            pe = n.event.packed
+            tz = _event_target_zone(pe)
             sm_id = get(zone_to_sm, tz, 1)
             sm = submodels[sm_id]
-            uid = _event_entity_id(n.event.inner)
+            uid = _event_entity_id(pe)
             if uid > UInt64(0) && K > 1
                 if haskey(world.entry_times, uid)
                     sm.local_world.entry_times[uid] = world.entry_times[uid]
@@ -295,7 +335,7 @@ function ConservativePDESEngine(
                 push_node!(sm.fel.queue, n.key, n.event, n.t)
             else
                 sm.fel.active_origin_zone = Int32(tz)
-                schedule!(sm.fel, n.event.inner, n.t)
+                schedule_packed!(sm.fel, pe, n.t)
                 sm.fel.active_origin_zone = Int32(0)
             end
         end
@@ -303,9 +343,12 @@ function ConservativePDESEngine(
 
     use_par = force_parallel || (n_workers > 1 && K > 1)
     init_workers = use_par ? min(max(1, n_workers), K) : 1
+    master_pos = count(zk -> zk > 0, keys(world.zone_stats))
     return ConservativePDESEngine(
         submodels,
         zone_to_sm,
+        zone_to_sm_vec,
+        master_pos,
         graph,
         max(1, n_workers),
         max(1, min_window_events),
@@ -338,6 +381,7 @@ end
     s.busy_time             = 0.0
     s.uptime                = 0.0
     s.warmup_complete       = warmup_complete
+    s.recent_sample_cursor  = 0
     return s
 end
 
@@ -372,48 +416,85 @@ function sync_submodel_worlds_to_master!(engine::ConservativePDESEngine, master_
     if has_z0
         _reset_simstats!(master_world.zone_stats[0], master_world.zone_stats[0].warmup_complete)
     end
-    for (zk, zs) in master_world.zone_stats
-        if zk < 0
-            _reset_simstats!(zs, zs.warmup_complete)
+    m_nonneg = engine.master_pos_stats + (has_z0 ? 1 : 0) + (master_world.prio0_zone_stats !== nothing ? 1 : 0)
+    if length(master_world.zone_stats) > m_nonneg
+        for (zk, zs) in master_world.zone_stats
+            if zk < 0
+                _reset_simstats!(zs, zs.warmup_complete)
+            end
         end
+    else
+        p0 = master_world.prio0_zone_stats
+        p0 !== nothing && _reset_simstats!(p0, p0.warmup_complete)
     end
 
     empty!(master_world.des_agents)
     empty!(master_world.entry_times)
 
     for sm in engine.submodels
-        _add_simstats!(master_world.stats, sm.local_world.stats)
-        if has_z0 && haskey(sm.local_world.zone_stats, 0)
-            _add_simstats!(master_world.zone_stats[0], sm.local_world.zone_stats[0])
+        lw = sm.local_world
+        _add_simstats!(master_world.stats, lw.stats)
+        if has_z0 && haskey(lw.zone_stats, 0)
+            _add_simstats!(master_world.zone_stats[0], lw.zone_stats[0])
         end
-        for (zk, zs) in sm.local_world.zone_stats
-            if zk < 0
-                dst_zs = get!(master_world.zone_stats, zk) do
-                    s = SimStats()
-                    s.warmup_complete = zs.warmup_complete
-                    s
+        sm_expected_nonneg = sm.pos_stat_count + (has_z0 && haskey(lw.zone_stats, 0) ? 1 : 0) +
+                             (lw.prio0_zone_stats !== nothing ? 1 : 0)
+        if length(lw.zone_stats) <= sm_expected_nonneg
+            sp0 = lw.prio0_zone_stats
+            if sp0 !== nothing
+                mp0 = master_world.prio0_zone_stats
+                if mp0 === nothing
+                    mp0 = get!(master_world.zone_stats, -100) do
+                        s = SimStats()
+                        s.warmup_complete = sp0.warmup_complete
+                        s
+                    end
+                    master_world.prio0_zone_stats = mp0
                 end
-                _add_simstats!(dst_zs, zs)
+                _add_simstats!(mp0, sp0)
+            end
+        else
+            for (zk, zs) in lw.zone_stats
+                if zk < 0
+                    dst_zs = get!(master_world.zone_stats, zk) do
+                        s = SimStats()
+                        s.warmup_complete = zs.warmup_complete
+                        s
+                    end
+                    zk == -100 && master_world.prio0_zone_stats === nothing && (master_world.prio0_zone_stats = dst_zs)
+                    _add_simstats!(dst_zs, zs)
+                end
             end
         end
-        for (uid, ag) in sm.local_world.des_agents
+        for (uid, ag) in lw.des_agents
             master_world.des_agents[uid] = ag
         end
-        for (uid, et) in sm.local_world.entry_times
+        for (uid, et) in lw.entry_times
             master_world.entry_times[uid] = et
         end
-        for (uid, attrs) in sm.local_world.entity_attributes
-            master_world.entity_attributes[uid] = attrs
+        if !isempty(lw.entity_attributes)
+            for (uid, attrs) in lw.entity_attributes
+                master_world.entity_attributes[uid] = attrs
+            end
         end
-        for (uid, vis) in sm.local_world.entity_visuals
-            master_world.entity_visuals[uid] = vis
+        if !isempty(lw.entity_visuals)
+            for (uid, vis) in lw.entity_visuals
+                master_world.entity_visuals[uid] = vis
+            end
         end
-        for (uid, k) in sm.local_world.entity_kinematics
-            master_world.entity_kinematics[uid] = k
+        if !isempty(lw.entity_kinematics)
+            for (uid, k) in lw.entity_kinematics
+                master_world.entity_kinematics[uid] = k
+            end
         end
         for zid in sm.zone_ids
-            if haskey(sm.local_world.zone_entity_seqs, zid)
-                master_world.zone_entity_seqs[zid] = sm.local_world.zone_entity_seqs[zid]
+            ent_seq = zid > 0 && zid <= length(lw.zone_entity_seqs_vec) ?
+                      (@inbounds lw.zone_entity_seqs_vec[zid]) :
+                      get(lw.zone_entity_seqs, zid, UInt64(0))
+            master_world.zone_entity_seqs[zid] = ent_seq
+            if zid > 0
+                SimCore._ensure_zone_vec_capacity!(master_world, zid)
+                @inbounds master_world.zone_entity_seqs_vec[zid] = ent_seq
             end
         end
     end
@@ -423,21 +504,28 @@ end
 
 @inline function _flush_staged_outbox!(engine::ConservativePDESEngine, sm::SubModelPartition)
     isempty(sm.fel.staged_outbox) && return nothing
+    z2sm = engine.zone_to_submodel_vec
+    z2sm_len = length(z2sm)
     for out_node in sm.fel.staged_outbox
-        tz = _event_target_zone(out_node.event.inner)
-        target_sm = get(engine.zone_to_submodel, tz, 0)
+        pe = out_node.event.packed
+        tz = _event_target_zone(pe)
+        target_sm = (tz > 0 && tz <= z2sm_len) ? (@inbounds z2sm[tz]) : get(engine.zone_to_submodel, tz, 0)
         if target_sm == 0 || target_sm == sm.submodel_id
             push_node!(sm.fel.queue, out_node.key, out_node.event, out_node.t)
             continue
         end
 
-        if engine.dep_graph.strict_check && haskey(engine.dep_graph.edge_lookup, (sm.submodel_id, target_sm))
-            edge = engine.dep_graph.edge_lookup[(sm.submodel_id, target_sm)]
-            if out_node.key.t_ps < edge.promised_ps[]
-                throw(AssertionError(
-                    "PDES Promise Violation on SubModel $(sm.submodel_id) -> $target_sm (zone $tz): " *
-                    "emitted event at t_ps=$(out_node.key.t_ps) ($(out_node.t)s) < promised_ps=$(edge.promised_ps[])"
-                ))
+        if engine.dep_graph.strict_check
+            for edge in @inbounds engine.dep_graph.outgoing[sm.submodel_id]
+                if edge.target_sm == target_sm
+                    if out_node.key.t_ps < edge.promised_ps[]
+                        throw(AssertionError(
+                            "PDES Promise Violation on SubModel $(sm.submodel_id) -> $target_sm (zone $tz): " *
+                            "emitted event at t_ps=$(out_node.key.t_ps) ($(out_node.t)s) < promised_ps=$(edge.promised_ps[])"
+                        ))
+                    end
+                    break
+                end
             end
         end
 
@@ -446,7 +534,7 @@ end
             sm.submodel_id,
             target_sm,
             out_node.key,
-            out_node.event.inner,
+            pe,
             out_node.t,
         )
         push_sync_event!(engine.submodels[target_sm].inbox, sync_ev)
@@ -467,14 +555,15 @@ end
     while (k = peek_key(sm.fel)) !== nothing && k.t_ps <= horizon_ps
         node = safe_dequeue_node!(sm.fel)
         node === nothing && break
+        pe = node.event.packed
         sm.local_world.time = node.t
-        sm.fel.active_origin_zone = default_event_zone(node.event.inner)
-        dispatch!(
+        sm.fel.active_origin_zone = default_event_zone(pe)
+        dispatch_packed!(
             sm.local_world,
             sm.fel,
             configs,
             sm.rng,
-            node.event.inner,
+            pe,
             node.t;
             pipeline = pipeline,
             sync_bufs = sync_bufs,
@@ -517,11 +606,12 @@ function step_des_engine_until!(
     while (k = peek_key(fel)) !== nothing && k.t_ps <= ceiling_ps
         node = safe_dequeue_node!(fel)
         node === nothing && break
+        pe = node.event.packed
         world.time = node.t
         if fel.deterministic_mode
-            fel.active_origin_zone = default_event_zone(node.event.inner)
+            fel.active_origin_zone = default_event_zone(pe)
         end
-        dispatch!(world, fel, configs, rng, node.event.inner, node.t; pipeline = pipeline, sync_bufs = sync_bufs)
+        dispatch_packed!(world, fel, configs, rng, pe, node.t; pipeline = pipeline, sync_bufs = sync_bufs)
         if fel.deterministic_mode
             fel.active_origin_zone = Int32(0)
         end
@@ -530,6 +620,233 @@ function step_des_engine_until!(
     world.time = t_target
     engine.total_events += n_exec
     return n_exec
+end
+
+@inline _pdes_cpu_pause() = ccall(:jl_cpu_pause, Cvoid, ())
+
+"""
+    PDESWorkerSlot
+
+Per-worker synchronization slot in `PersistentPDESWorkerPool`, cache-line padded to
+avoid false sharing between worker threads on `cmd_gen` / `done_gen` / `is_parked`.
+"""
+mutable struct PDESWorkerSlot
+    worker_id   :: Int
+    thread_id   :: Int
+    cmd_gen     :: Threads.Atomic{Int64}
+    done_gen    :: Threads.Atomic{Int64}
+    is_parked   :: Threads.Atomic{Int64}
+    windows_run :: Int64
+    wake_event  :: Threads.Event
+    task        :: Union{Nothing, Task}
+    last_error  :: Any
+    _pad1       :: Int64
+    _pad2       :: Int64
+    _pad3       :: Int64
+    _pad4       :: Int64
+    _pad5       :: Int64
+    _pad6       :: Int64
+end
+
+"""
+    PersistentPDESWorkerPool
+
+Long-lived worker pool pinned to threads `2..Threads.nthreads()` using per-slot
+atomic generation barriers (`cmd_gen` / `done_gen`) so `ConservativePDESEngine`
+parallel windows dispatch with zero per-window heap allocations and sub-microsecond
+synchronization. Workers automatically park on `Threads.Event` after a short idle
+spin (`2048` iterations) when outside `step_des_engine_until!` so idle CPU is 0%.
+"""
+mutable struct PersistentPDESWorkerPool
+    slots            :: Vector{PDESWorkerSlot}
+    next_task_idx    :: Threads.Atomic{Int64}
+    step_state       :: Threads.Atomic{Int64}   # 0 = idle/park, 1 = active_step, 2 = shutdown
+    parked_workers   :: Threads.Atomic{Int64}
+    n_active_sm      :: Int
+    eff_workers      :: Int
+    active_workers   :: Int
+    active_engine    :: Union{Nothing, ConservativePDESEngine}
+    active_configs   :: Union{Nothing, Dict{Int, ZoneConfig}}
+    active_pipeline  :: Union{Nothing, StatsPipeline}
+    active_sync_bufs :: Union{Nothing, HybridSyncBuffers}
+    lock             :: Threads.SpinLock
+end
+
+const _GLOBAL_PDES_WORKER_POOL = PersistentPDESWorkerPool(
+    PDESWorkerSlot[],
+    Threads.Atomic{Int64}(0),
+    Threads.Atomic{Int64}(0),
+    Threads.Atomic{Int64}(0),
+    0,
+    1,
+    0,
+    nothing,
+    nothing,
+    nothing,
+    nothing,
+    Threads.SpinLock(),
+)
+
+"""
+    get_pdes_worker_pool() -> PersistentPDESWorkerPool
+
+Return the global persistent atomic spin-barrier worker pool used by `ConservativePDESEngine`.
+"""
+@inline get_pdes_worker_pool()::PersistentPDESWorkerPool = _GLOBAL_PDES_WORKER_POOL
+
+@inline function _wake_pdes_pool!(pool::PersistentPDESWorkerPool, n_helpers::Int)
+    if pool.parked_workers[] > Int64(0)
+        slots = pool.slots
+        lim = min(n_helpers, length(slots))
+        @inbounds for i in 1:lim
+            s = slots[i]
+            s.is_parked[] != Int64(0) && notify(s.wake_event)
+        end
+    end
+    return nothing
+end
+
+@inline function _run_pdes_worker_share!(
+    pool::PersistentPDESWorkerPool,
+    engine::ConservativePDESEngine,
+    configs::Dict{Int, ZoneConfig},
+    pipeline::Union{Nothing, StatsPipeline},
+    sync_bufs::Union{Nothing, HybridSyncBuffers},
+    w_idx::Int,
+    eff_workers::Int,
+    n_active::Int,
+)
+    if w_idx <= n_active
+        sm_idx = @inbounds engine.active_sm_buf[w_idx]
+        part = @inbounds engine.submodels[sm_idx]
+        _execute_submodel_window!(engine, part, configs; pipeline = pipeline, sync_bufs = sync_bufs)
+    end
+    if n_active > eff_workers
+        while true
+            a_idx = Int(Threads.atomic_add!(pool.next_task_idx, Int64(1)))
+            a_idx > n_active && break
+            sm_idx2 = @inbounds engine.active_sm_buf[a_idx]
+            part2 = @inbounds engine.submodels[sm_idx2]
+            _execute_submodel_window!(engine, part2, configs; pipeline = pipeline, sync_bufs = sync_bufs)
+        end
+    end
+    return nothing
+end
+
+function _ensure_pdes_pool_workers!(pool::PersistentPDESWorkerPool, target_helpers::Int)
+    cur = length(pool.slots)
+    clamped_target = min(target_helpers, Threads.nthreads() - 1)
+    clamped_target <= cur && return nothing
+    for w_id in (cur + 1):clamped_target
+        tid = w_id + 1
+        ev = Threads.Event(true)
+        slot = PDESWorkerSlot(
+            w_id, tid,
+            Threads.Atomic{Int64}(0),
+            Threads.Atomic{Int64}(0),
+            Threads.Atomic{Int64}(0),
+            Int64(0),
+            ev,
+            nothing,
+            nothing,
+            0, 0, 0, 0, 0, 0,
+        )
+        t = Task() do
+            local_gen = Int64(0)
+            while true
+                st = pool.step_state[]
+                st == Int64(2) && break
+                cg = slot.cmd_gen[]
+                if cg > local_gen
+                    local_gen = cg
+                    slot.last_error = nothing
+                    try
+                        eng = pool.active_engine
+                        cfgs = pool.active_configs
+                        if eng !== nothing && cfgs !== nothing
+                            _run_pdes_worker_share!(
+                                pool, eng, cfgs, pool.active_pipeline, pool.active_sync_bufs,
+                                slot.worker_id + 1, pool.eff_workers, pool.n_active_sm,
+                            )
+                        end
+                    catch err
+                        slot.last_error = CapturedException(err, catch_backtrace())
+                    finally
+                        slot.windows_run += 1
+                        slot.done_gen[] = local_gen
+                    end
+                elseif st == Int64(1)
+                    _pdes_cpu_pause()
+                    GC.safepoint()
+                else
+                    spun = 0
+                    while pool.step_state[] == Int64(0) && slot.cmd_gen[] == local_gen && spun < 2048
+                        _pdes_cpu_pause()
+                        GC.safepoint()
+                        spun += 1
+                    end
+                    if pool.step_state[] == Int64(0) && slot.cmd_gen[] == local_gen
+                        Threads.atomic_add!(pool.parked_workers, Int64(1))
+                        slot.is_parked[] = Int64(1)
+                        if pool.step_state[] == Int64(0) && slot.cmd_gen[] == local_gen
+                            wait(ev)
+                        end
+                        slot.is_parked[] = Int64(0)
+                        Threads.atomic_sub!(pool.parked_workers, Int64(1))
+                    end
+                end
+            end
+        end
+        t.sticky = true
+        ccall(:jl_set_task_tid, Cvoid, (Any, Cint), t, Cint(tid - 1))
+        slot.task = t
+        push!(pool.slots, slot)
+        schedule(t)
+    end
+    return nothing
+end
+
+@inline function _dispatch_pdes_window_spin!(
+    pool::PersistentPDESWorkerPool,
+    engine::ConservativePDESEngine,
+    configs::Dict{Int, ZoneConfig},
+    eff_workers::Int,
+    n_active::Int,
+)
+    n_helpers = min(eff_workers - 1, length(pool.slots))
+    pool.active_engine = engine
+    pool.active_configs = configs
+    pool.active_pipeline = nothing
+    pool.active_sync_bufs = nothing
+    pool.eff_workers = n_helpers + 1
+    pool.n_active_sm = n_active
+    pool.active_workers = n_helpers
+    pool.next_task_idx[] = Int64(n_helpers + 2)
+
+    slots = pool.slots
+    @inbounds for i in 1:n_helpers
+        s = slots[i]
+        g = s.cmd_gen[] + Int64(1)
+        s.cmd_gen[] = g
+    end
+    _wake_pdes_pool!(pool, n_helpers)
+
+    _run_pdes_worker_share!(pool, engine, configs, nothing, nothing, 1, n_helpers + 1, n_active)
+
+    @inbounds for i in 1:n_helpers
+        s = slots[i]
+        target_g = s.cmd_gen[]
+        while s.done_gen[] < target_g
+            _pdes_cpu_pause()
+            GC.safepoint()
+        end
+        if s.last_error !== nothing
+            err = s.last_error
+            s.last_error = nothing
+            throw(err)
+        end
+    end
+    return nothing
 end
 
 function step_des_engine_until!(
@@ -560,96 +877,127 @@ function step_des_engine_until!(
     step_events = Int64(0)
     local_next_vec = engine.local_next_buf
     active_sm_vec = engine.active_sm_buf
-    while true
-        # Phase 1a: Drain cross-SubModel inboxes & update local_next_ps
-        global_min_ps = typemax(Int64)
-        for sm in engine.submodels
-            drain_sync_events!(sm.inbox, sm.local_world, sm.fel)
-            k = peek_key(sm.fel)
-            sm.local_next_ps = k === nothing ? typemax(Int64) : k.t_ps
-            if sm.local_next_ps < global_min_ps
-                global_min_ps = sm.local_next_ps
-            end
-        end
+    pool::Union{Nothing, PersistentPDESWorkerPool} = nothing
+    spin_pool_entered = false
+    can_use_spin = Threads.threadid() == 1 && Threads.nthreads() > 1 && engine.n_workers > 1
 
-        # If no SubModel has any event at or before ceiling_ps, we are done!
-        global_min_ps > ceiling_ps && break
-
-        # Phase 1b: Transitive promise propagation across SubModelDependencyGraph
-        for idx in 1:K
-            @inbounds local_next_vec[idx] = engine.submodels[idx].local_next_ps
-        end
-        propagate_promises!(engine.dep_graph, local_next_vec)
-
-        # Phase 1c: Compute each SubModel's conservative safe execution horizon T_safe(B)
-        # and collect active SubModels (with local_next_ps <= safe_horizon_ps) without allocation
-        n_active_sm = 0
-        for idx in 1:K
-            local sm = @inbounds engine.submodels[idx]
-            h_ps = safe_horizon_ps(engine.dep_graph, sm.submodel_id, ceiling_ps)
-            sm.safe_horizon_ps = h_ps
-            if sm.local_next_ps <= h_ps
-                n_active_sm += 1
-                @inbounds active_sm_vec[n_active_sm] = idx
-            else
-                sm.events_in_window = 0
-            end
-        end
-
-        # Phase 2: Execute safe windows across active SubModels (parallel or adaptive serial fallback)
-        # Note: Only wake multiple worker threads when >= 2 SubModels actually have ready events!
-        if (engine.force_parallel || engine.use_parallel_mode) && engine.n_workers > 1 && n_active_sm >= 2
-            engine.parallel_windows += 1
-            eff_workers = min(engine.n_workers, n_active_sm, Threads.nthreads())
-            engine.active_workers_last = eff_workers
-            Threads.@threads :static for a_idx in 1:n_active_sm
-                local sm_idx = @inbounds active_sm_vec[a_idx]
-                local part = @inbounds engine.submodels[sm_idx]
-                _execute_submodel_window!(engine, part, configs)
-            end
-        else
-            engine.serial_windows += 1
-            engine.active_workers_last = 1
-            for a_idx in 1:n_active_sm
-                local sm_idx = @inbounds active_sm_vec[a_idx]
-                local part = @inbounds engine.submodels[sm_idx]
-                _execute_submodel_window!(engine, part, configs)
-            end
-        end
-
-        win_events = 0
-        for sm in engine.submodels
-            win_events += sm.events_in_window
-        end
-        step_events += win_events
-        engine.total_windows += 1
-        engine.total_events += win_events
-
-        # Update adaptive EWMA density gate (O(1) register arithmetic, 0 bytes allocated)
-        if !engine.force_parallel
-            prev_mode = engine.use_parallel_mode
-            engine.ewma_events_per_win = 0.85 * engine.ewma_events_per_win + 0.15 * Float64(win_events)
-            new_mode = (engine.ewma_events_per_win >= Float64(engine.min_window_events)) && (engine.n_workers > 1)
-            if new_mode != prev_mode
-                engine.mode_switches += 1
-            end
-            engine.use_parallel_mode = new_mode
-        end
-
-        # Safety guard against zero-promise cycles (if caller bypassed Union-Find contraction)
-        if win_events == 0
-            # Advance the single globally earliest event serially to guarantee forward progress
-            best_sm = 1
-            for idx in 2:K
-                if engine.submodels[idx].local_next_ps < engine.submodels[best_sm].local_next_ps
-                    best_sm = idx
+    try
+        while true
+            # Phase 1a: Drain cross-SubModel inboxes & update local_next_ps
+            global_min_ps = typemax(Int64)
+            for sm in engine.submodels
+                drain_sync_events!(sm.inbox, sm.local_world, sm.fel)
+                k = peek_key(sm.fel)
+                sm.local_next_ps = k === nothing ? typemax(Int64) : k.t_ps
+                if sm.local_next_ps < global_min_ps
+                    global_min_ps = sm.local_next_ps
                 end
             end
-            sm = engine.submodels[best_sm]
-            sm.safe_horizon_ps = sm.local_next_ps
-            _execute_submodel_window!(engine, sm, configs)
-            step_events += sm.events_in_window
-            engine.total_events += sm.events_in_window
+
+            # If no SubModel has any event at or before ceiling_ps, we are done!
+            global_min_ps > ceiling_ps && break
+
+            # Phase 1b: Transitive promise propagation across SubModelDependencyGraph
+            for idx in 1:K
+                @inbounds local_next_vec[idx] = engine.submodels[idx].local_next_ps
+            end
+            propagate_promises!(engine.dep_graph, local_next_vec)
+
+            # Phase 1c: Compute each SubModel's conservative safe execution horizon T_safe(B)
+            # and collect active SubModels (with local_next_ps <= safe_horizon_ps) without allocation
+            n_active_sm = 0
+            for idx in 1:K
+                local sm = @inbounds engine.submodels[idx]
+                h_ps = safe_horizon_ps(engine.dep_graph, sm.submodel_id, ceiling_ps)
+                sm.safe_horizon_ps = h_ps
+                if sm.local_next_ps <= h_ps
+                    n_active_sm += 1
+                    @inbounds active_sm_vec[n_active_sm] = idx
+                else
+                    sm.events_in_window = 0
+                end
+            end
+
+            # Phase 2: Execute safe windows across active SubModels (parallel or adaptive serial fallback)
+            # Note: Only wake multiple worker threads when >= 2 SubModels actually have ready events!
+            if (engine.force_parallel || engine.use_parallel_mode) && engine.n_workers > 1 && n_active_sm >= 2
+                engine.parallel_windows += 1
+                eff_workers = min(engine.n_workers, n_active_sm, Threads.nthreads())
+                engine.active_workers_last = eff_workers
+                if can_use_spin && !spin_pool_entered
+                    p = get_pdes_worker_pool()
+                    if trylock(p.lock)
+                        pool = p
+                        max_h = min(engine.n_workers, K, Threads.nthreads()) - 1
+                        _ensure_pdes_pool_workers!(p, max_h)
+                        p.step_state[] = Int64(1)
+                        _wake_pdes_pool!(p, max_h)
+                        spin_pool_entered = true
+                    end
+                end
+                if spin_pool_entered && pool !== nothing && eff_workers >= 2
+                    _dispatch_pdes_window_spin!(pool, engine, configs, eff_workers, n_active_sm)
+                else
+                    Threads.@threads :static for a_idx in 1:n_active_sm
+                        local sm_idx = @inbounds active_sm_vec[a_idx]
+                        local part = @inbounds engine.submodels[sm_idx]
+                        _execute_submodel_window!(engine, part, configs)
+                    end
+                end
+            else
+                engine.serial_windows += 1
+                engine.active_workers_last = 1
+                for a_idx in 1:n_active_sm
+                    local sm_idx = @inbounds active_sm_vec[a_idx]
+                    local part = @inbounds engine.submodels[sm_idx]
+                    _execute_submodel_window!(engine, part, configs)
+                end
+            end
+
+            win_events = 0
+            for sm in engine.submodels
+                win_events += sm.events_in_window
+            end
+            step_events += win_events
+            engine.total_windows += 1
+            engine.total_events += win_events
+
+            # Update adaptive EWMA density gate (O(1) register arithmetic, 0 bytes allocated)
+            if !engine.force_parallel
+                prev_mode = engine.use_parallel_mode
+                engine.ewma_events_per_win = 0.85 * engine.ewma_events_per_win + 0.15 * Float64(win_events)
+                new_mode = (engine.ewma_events_per_win >= Float64(engine.min_window_events)) && (engine.n_workers > 1)
+                if new_mode != prev_mode
+                    engine.mode_switches += 1
+                end
+                engine.use_parallel_mode = new_mode
+            end
+
+            # Safety guard against zero-promise cycles (if caller bypassed Union-Find contraction)
+            if win_events == 0
+                # Advance the single globally earliest event serially to guarantee forward progress
+                best_sm = 1
+                for idx in 2:K
+                    if engine.submodels[idx].local_next_ps < engine.submodels[best_sm].local_next_ps
+                        best_sm = idx
+                    end
+                end
+                sm = engine.submodels[best_sm]
+                sm.safe_horizon_ps = sm.local_next_ps
+                _execute_submodel_window!(engine, sm, configs)
+                step_events += sm.events_in_window
+                engine.total_events += sm.events_in_window
+            end
+        end
+    finally
+        if spin_pool_entered && pool !== nothing
+            pool.step_state[] = Int64(0)
+            pool.active_workers = 0
+            pool.active_engine = nothing
+            pool.active_configs = nothing
+            pool.active_pipeline = nothing
+            pool.active_sync_bufs = nothing
+            unlock(pool.lock)
         end
     end
 
@@ -687,6 +1035,7 @@ function consolidate_to_serial_fel!(
     empty!(target_fel.staged_outbox)
     target_fel.deterministic_mode = true
     target_fel.owned_zones = nothing
+    _rebuild_owned_zones_mask!(target_fel)
 
     for sm in engine.submodels
         for (zid, zseq) in sm.fel.zone_seqs

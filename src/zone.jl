@@ -459,11 +459,75 @@ function ZoneConfig(;
                Float64(conveyor_gap))
 end
 
+function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)
+    zone.cached_config = cfg
+    zone.is_conveyor = cfg.is_conveyor
+    zone.conveyor_mode = cfg.conveyor_mode
+    zone.process_mode = cfg.process_mode
+    zone.intake_mode = cfg.intake_mode
+    zone.path_length = cfg.path_length
+    zone.nominal_speed = cfg.nominal_speed
+    zone.conveyor_pitch = cfg.conveyor_pitch
+    zone.conveyor_gap = cfg.conveyor_gap
+    zone.conveyor_index_interval = cfg.conveyor_index_interval
+    world.has_conveyor_zones |= (zone.is_conveyor || zone.conveyor_mode !== :free_flow)
+
+    d = cfg.service_dist.dist
+    if d isa Exponential{Float64}
+        zone.service_kind = 0x01
+        zone.service_param1 = d.θ
+    elseif d isa Dirac{Float64}
+        zone.service_kind = 0x02
+        zone.service_param1 = d.value
+    elseif d isa Erlang{Float64}
+        zone.service_kind = 0x03
+        zone.service_param1 = d.θ
+        zone.service_param2 = Int(d.α)
+    else
+        zone.service_kind = 0x00
+    end
+
+    arr = cfg.arrival
+    if arr isa NoArrival
+        zone.arrival_kind = 0x00
+        zone.arrival_rate_inv = 0.0
+    elseif arr isa PoissonArrival
+        zone.arrival_kind = 0x01
+        zone.arrival_rate_inv = 1.0 / arr.rate
+    else
+        zone.arrival_kind = 0x02
+        zone.arrival_rate_inv = 0.0
+    end
+
+    rt = cfg.routing
+    if rt isa ExitSystem
+        zone.routing_kind = 0x00
+        zone.fixed_route_to = 0
+    elseif rt isa FixedRoute
+        zone.routing_kind = 0x01
+        zone.fixed_route_to = rt.to
+    else
+        zone.routing_kind = 0x02
+        zone.fixed_route_to = 0
+    end
+
+    if !isempty(world.zone_attributes)
+        bag = get(world.zone_attributes, cfg.id, nothing)
+        if bag !== nothing
+            for (k, v) in bag
+                SimCore._sync_zone_state_attr!(world, cfg.id, k, v)
+            end
+        end
+    end
+    return zone
+end
+
 """
     build_world!(world, configs...) -> world
 
 Register all zones defined by `ZoneConfig` into a `SimWorld`.
-Sets up `ZoneState` for each zone with the correct capacity and server count.
+Sets up `ZoneState` for each zone with the correct capacity and server count,
+populates dense zone vectors, and binds cached `ZoneConfig` fast-path metadata.
 Also registers per-zone `SimStats` in `world.zone_stats` for multi-zone tracking.
 """
 function build_world!(world::SimWorld, configs::ZoneConfig...)
@@ -471,20 +535,14 @@ function build_world!(world::SimWorld, configs::ZoneConfig...)
         add_zone!(world, cfg.id;
                   capacity    = cfg.capacity,
                   num_servers = cfg.num_servers)
-        # Register per-zone stats for multi-zone scenarios
-        world.zone_stats[cfg.id] = SimStats()
-        if cfg.is_conveyor || cfg.conveyor_mode != :free_flow || cfg.intake_mode != :slot_order ||
-           cfg.process_mode != :standard || cfg.path_length != 5.0 || cfg.nominal_speed != 1.5
-            SimCore.set_zone_attribute!(world, cfg.id, "_is_conveyor", cfg.is_conveyor)
-            SimCore.set_zone_attribute!(world, cfg.id, "_conveyor_mode", cfg.conveyor_mode)
-            SimCore.set_zone_attribute!(world, cfg.id, "_conveyor_pitch", cfg.conveyor_pitch)
-            SimCore.set_zone_attribute!(world, cfg.id, "_conveyor_gap", cfg.conveyor_gap)
-            SimCore.set_zone_attribute!(world, cfg.id, "_conveyor_index_interval", cfg.conveyor_index_interval)
-            SimCore.set_zone_attribute!(world, cfg.id, "_process_mode", cfg.process_mode)
-            SimCore.set_zone_attribute!(world, cfg.id, "_path_length", cfg.path_length)
-            SimCore.set_zone_attribute!(world, cfg.id, "_nominal_speed", cfg.nominal_speed)
-            SimCore.set_zone_attribute!(world, cfg.id, "_intake_mode", cfg.intake_mode)
+        # Register per-zone stats for multi-zone scenarios (both Dict and dense vector)
+        zs = SimStats()
+        world.zone_stats[cfg.id] = zs
+        if cfg.id > 0
+            SimCore._ensure_zone_vec_capacity!(world, cfg.id)
+            @inbounds world.zone_stats_vec[cfg.id] = zs
         end
+        _bind_zone_config!(world, get_zone(world, cfg.id), cfg)
     end
     return world
 end
