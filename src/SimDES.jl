@@ -30,6 +30,7 @@ using Random: AbstractRNG, MersenneTwister, Xoshiro, default_rng
 # ── Source files ──────────────────────────────────────────────────────────────
 include("fel.jl")
 include("zone.jl")
+include("port_intake.jl")
 include("dispatch.jl")
 include("warmup.jl")
 include("loop.jl")

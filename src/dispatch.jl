@@ -1444,7 +1444,7 @@ Extract mean service time (E[S] = 1/μ) from zone configuration.
 _mean_service_time(cfg::ZoneConfig) = mean(cfg.service_dist.dist)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SimViz M-1: Service overrides, CustomUserEvent, Conveyor Physics & Hook Commands
+# Hook runtime M-1: Service overrides, CustomUserEvent, Conveyor Physics & Hook Commands
 # ─────────────────────────────────────────────────────────────────────────────
 
 @inline function _compute_service_duration!(
@@ -2010,15 +2010,14 @@ function _try_pull_from_upstream_queues!(
     imode = zone.intake_mode
     imode === :custom && return nothing   # handled by user's on_pull hook
 
-    ctx = SimCore.HookContext(world, 0, station_id, get(pd.handle_to_name, h, ""), t; rng=rng, fel=fel, configs=configs)
     pulled = if imode === :round_robin
-        SimCore.SimViz.pull_from_port_round_robin!(ctx, :in_flow)
+        _des_pull_round_robin!(world, h, :in_flow)
     elseif imode === :longest_queue
-        SimCore.SimViz.pull_from_port_longest!(ctx, :in_flow)
+        _des_pull_longest!(world, h, :in_flow)
     elseif imode === :highest_fill
-        SimCore.SimViz.pull_from_port_highest_fill!(ctx, :in_flow)
+        _des_pull_highest_fill!(world, h, :in_flow)
     else
-        SimCore.SimViz.pull_from_port_slot_order!(ctx, :in_flow)
+        _des_pull_slot_order!(world, h, :in_flow)
     end
 
     if isvalid(pulled)

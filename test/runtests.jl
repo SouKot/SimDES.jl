@@ -1261,7 +1261,12 @@ end  # Sprint 2C testset
 
         # Warp entity 1 near end (9.0m of 10.0m at 1 m/s -> completes at t=1.5 instead of t=10.0)
         ctx_d = SimCore.HookContext(world, UInt64(1), 1, "z1", 0.5; fel=fel, configs=configs)
-        SimCore.SimViz.set_distance!(ctx_d, SimCore.EntityHandle(Int32(1), UInt8(2)), 9.0)
+        k_warped = get(world.entity_kinematics, UInt64(1), nothing)
+        if k_warped !== nothing
+            k_warped.base_distance = clamp(9.0, 0.0, k_warped.path_length)
+            k_warped.last_update_time = ctx_d.t
+        end
+        push!(ctx_d.commands, SimCore.HookCommand(SimCore.OP_SET_DISTANCE; target_id=Int64(1), float_arg=9.0))
         SimDES.apply_hook_commands!(world, fel, configs, rng, ctx_d)
         step_des_engine_until!(eng, world, configs, 1.6; rng=rng)
         @test world.stats.total_departures == 1
