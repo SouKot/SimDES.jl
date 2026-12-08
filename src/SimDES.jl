@@ -77,7 +77,7 @@ export ArrivalProcess, NoArrival, PoissonArrival, NHPPArrival
 export FailureModel, NoFailure, BernoulliFailure
 
 # Dispatch (generic — users can extend with their own methods)
-export dispatch!, dispatch_packed!, apply_hook_commands!
+export dispatch!, dispatch_packed!, apply_hook_commands!, enqueue_control_bindings!
 
 # Warmup detector
 export WelchDetector, update!, warmup_complete
@@ -102,6 +102,7 @@ export safe_horizon_ps, min_positive_promise_ps
 export CrossSubModelSyncEvent, on_sender_side!, on_target_side!
 export LockFreeMPSCQueue, push_sync_event!, drain_sync_events!
 export AbstractDESEngine, SerialDESEngine, SubModelPartition, ConservativePDESEngine
+export wants_detector_hazard_zones, on_detector_trip!
 export PDESWorkerSlot, PersistentPDESWorkerPool, get_pdes_worker_pool
 export ErsDESEngine, ErsJob, sync_ers_to_world!, set_ers_routing_override!, reroute_ers_avoid_zones!
 export ers_submodel_telemetry, ers_promise_telemetry

@@ -50,7 +50,11 @@ function run_mm1!(λ::Float64, μ::Float64;
     configs = Dict(1 => cfg)
     build_world!(world, cfg)
     clock = SimClock(Inf)
-    world.stats.warmup_complete = true   # skip warmup for validation runners
+    world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs   # skip warmup for validation runners
 
     # Seed first arrival
     t_first = rand(rng, Exponential(1.0/λ))
@@ -94,7 +98,11 @@ function run_mmc!(λ::Float64, μ::Float64, c::Int;
     configs = Dict(1 => cfg)
     build_world!(world, cfg)
     clock = SimClock(Inf)
-    world.stats.warmup_complete = true   # skip warmup for validation runners
+    world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs   # skip warmup for validation runners
 
     t_first = rand(rng, Exponential(1.0/λ))
     schedule!(fel, EntityArrival(new_entity_id!(world), 1, t_first), t_first)
@@ -136,7 +144,11 @@ function run_mm1k!(λ::Float64, μ::Float64, K::Int;
     configs = Dict(1 => cfg)
     build_world!(world, cfg)
     clock = SimClock(Inf)
-    world.stats.warmup_complete = true   # skip warmup for validation runners
+    world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs   # skip warmup for validation runners
 
     t_first = rand(rng, Exponential(1.0/λ))
     schedule!(fel, EntityArrival(new_entity_id!(world), 1, t_first), t_first)
@@ -178,7 +190,11 @@ function run_mg1!(λ::Float64, μ::Float64, k::Int;
     configs = Dict(1 => cfg)
     build_world!(world, cfg)
     clock = SimClock(Inf)
-    world.stats.warmup_complete = true   # skip warmup for validation runners
+    world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs   # skip warmup for validation runners
 
     t_first = rand(rng, Exponential(1.0/λ))
     schedule!(fel, EntityArrival(new_entity_id!(world), 1, t_first), t_first)
@@ -217,7 +233,11 @@ function run_md1!(λ::Float64, d::Float64;
     configs = Dict(1 => cfg)
     build_world!(world, cfg)
     clock = SimClock(Inf)
-    world.stats.warmup_complete = true   # skip warmup for validation runners
+    world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs   # skip warmup for validation runners
 
     t_first = rand(rng, Exponential(1.0/λ))
     schedule!(fel, EntityArrival(new_entity_id!(world), 1, t_first), t_first)
@@ -340,6 +360,10 @@ function run_priority!(;
     build_world!(world, cfg)
     clock = SimClock(Inf)
     world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs
 
     t_end = float(n_arrivals) / (λ_H + λ_L) * 1.5
 
@@ -363,8 +387,10 @@ function run_priority!(;
     # and apply ratio analysis using priority sampling
     # (Full per-class tracking requires additional stats fields — kept for Phase 2D)
     sm = sim_summary(world.zone_stats[1])
+    Wq_H_sim = haskey(world.zone_stats, -102) ? sim_summary(world.zone_stats[-102]).Wq : NaN
+    Wq_L_sim = haskey(world.zone_stats, -101) ? sim_summary(world.zone_stats[-101]).Wq : NaN
 
-    # Estimate class-specific Wq from theory (simulation validates monotonicity)
+    # Analytical non-preemptive HOL M/M/1 benchmarks
     ρ_H = λ_H / μ
     ρ_L = λ_L / μ
     ES2  = 2.0 / μ^2   # E[S²] for exponential
@@ -372,11 +398,12 @@ function run_priority!(;
     Wq_H_theory = R / (1.0 - ρ_H)
     Wq_L_theory = R / ((1.0 - ρ_H) * (1.0 - ρ_H - ρ_L))
 
-    return (Wq_overall = sm.Wq,
-            util       = sm.utilization,
+    return (Wq_overall  = sm.Wq,
+            util        = sm.utilization,
+            Wq_H_sim    = Wq_H_sim,
+            Wq_L_sim    = Wq_L_sim,
             Wq_H_theory = Wq_H_theory,
             Wq_L_theory = Wq_L_theory,
-            # Empirical: classes identifiable if we tag entities (future extension)
             n_arrivals  = world.stats.total_arrivals)
 end
 
@@ -402,6 +429,10 @@ function run_with_failures!(;
     build_world!(world, cfg)
     clock = SimClock(Inf)
     world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs
 
     t_first = rand(rng, Exponential(1.0/λ))
     schedule!(fel, EntityArrival(new_entity_id!(world), 1, t_first), t_first)
@@ -409,7 +440,8 @@ function run_with_failures!(;
     schedule!(fel, ResourceFailure(1, 1.0f0, t_fail), t_fail)
 
     effective_t_end = float(n_arrivals) / max(λ, 1e-6) * 1.5
-    stats = sim_loop!(world, fel, configs, clock, rng; t_end=effective_t_end)
+    pipeline = StatsPipeline(warmup=WARMUP_NONE)
+    stats = sim_loop!(world, fel, configs, clock, rng; t_end=effective_t_end, pipeline=pipeline)
 
     sm       = sim_summary(stats)
     theory_A = β / (α + β)
@@ -422,7 +454,10 @@ function run_with_failures!(;
 
     return (availability=avail_est, utilization=sm.utilization,
             W=sm.W, Wq=sm.Wq, theory_A=theory_A,
-            total_arrivals=stats.total_arrivals)
+            total_arrivals=stats.total_arrivals,
+            total_departures=stats.total_departures,
+            remaining_in_system=length(world.des_agents),
+            pipeline=pipeline)
 end
 
 """
@@ -454,6 +489,10 @@ function run_nhpp!(;
     build_world!(world, cfg)
     clock = SimClock(Inf)
     world.stats.warmup_complete = true
+    world.zone_stats[1].warmup_complete = true
+    sys_zs = SimStats()
+    sys_zs.warmup_complete = true
+    world.zone_stats[0] = sys_zs
 
     t_first = next_nhpp_arrival(sched, 0.0, rng)
     isfinite(t_first) && schedule!(fel, EntityArrival(new_entity_id!(world), 1, t_first), t_first)

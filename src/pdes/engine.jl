@@ -11,6 +11,22 @@ Provides a swappable execution layer for `SimDES`:
 abstract type AbstractDESEngine end
 
 """
+    wants_detector_hazard_zones(engine::AbstractDESEngine) -> Bool
+
+Return `true` when `engine` expects GodotBridge / runtime coupling to supply nearby
+spatial hazard zone IDs on virtual detector trip (`on_detector_trip!`).
+"""
+wants_detector_hazard_zones(::AbstractDESEngine)::Bool = false
+
+"""
+    on_detector_trip!(engine::AbstractDESEngine, world::SimWorld, hazard_zids::Set{Int}, t::Float64)
+
+Optional backend hook invoked when one or more virtual fire/smoke detectors trip at time `t`.
+Default implementation is a no-op; `ErsDESEngine` uses it to bypass hazard-adjacent lanes.
+"""
+on_detector_trip!(::AbstractDESEngine, ::SimWorld, ::Set{Int}, ::Float64) = Dict{Int, RoutingPolicy}()
+
+"""
     set_wire_delay!(world::SimWorld, from_zone::Int, to_zone::Int, delay_s::Real)
 
 Configure a physical transport delay `delay_s` (in seconds) on the directed wire `from_zone -> to_zone`.
@@ -184,6 +200,8 @@ mutable struct ConservativePDESEngine <: AbstractDESEngine
     active_workers_last  :: Int
     local_next_buf       :: Vector{Int64}
     active_sm_buf        :: Vector{Int}
+    submodel_pipelines   :: Vector{StatsPipeline}
+    submodel_sync_bufs   :: Vector{HybridSyncBuffers}
 end
 
 """
@@ -244,10 +262,8 @@ function ConservativePDESEngine(
             for (zid, cfg) in configs
                 src_sm = get(zone_to_sm, zid, 0)
                 src_sm == 0 && continue
-                dests, _ = _routing_dests(cfg.routing)
-                for d in copy(dests)
-                    d in cfg.downstream || push!(dests, d)
-                end
+                raw_dests, _ = _routing_dests(cfg.routing)
+                dests = Int[d for d in raw_dests]
                 for d in cfg.downstream
                     d in dests || push!(dests, d)
                 end
@@ -363,6 +379,8 @@ function ConservativePDESEngine(
         init_workers,
         Vector{Int64}(undef, K),
         Vector{Int}(undef, K),
+        [StatsPipeline(warmup = WARMUP_NONE) for _ in 1:K],
+        HybridSyncBuffers[HybridSyncBuffers(1) for _ in 1:K],
     )
 end
 
@@ -430,6 +448,9 @@ function sync_submodel_worlds_to_master!(engine::ConservativePDESEngine, master_
 
     empty!(master_world.des_agents)
     empty!(master_world.entry_times)
+    empty!(master_world.entity_attributes)
+    empty!(master_world.entity_visuals)
+    empty!(master_world.entity_kinematics)
 
     for sm in engine.submodels
         lw = sm.local_world
@@ -665,11 +686,11 @@ mutable struct PersistentPDESWorkerPool
     n_active_sm      :: Int
     eff_workers      :: Int
     active_workers   :: Int
-    active_engine    :: Union{Nothing, ConservativePDESEngine}
-    active_configs   :: Union{Nothing, Dict{Int, ZoneConfig}}
-    active_pipeline  :: Union{Nothing, StatsPipeline}
-    active_sync_bufs :: Union{Nothing, HybridSyncBuffers}
-    lock             :: Threads.SpinLock
+    active_engine        :: Union{Nothing, ConservativePDESEngine}
+    active_configs       :: Union{Nothing, Dict{Int, ZoneConfig}}
+    active_use_pipeline  :: Bool
+    active_use_sync_bufs :: Bool
+    lock                 :: Threads.SpinLock
 end
 
 const _GLOBAL_PDES_WORKER_POOL = PersistentPDESWorkerPool(
@@ -682,8 +703,8 @@ const _GLOBAL_PDES_WORKER_POOL = PersistentPDESWorkerPool(
     0,
     nothing,
     nothing,
-    nothing,
-    nothing,
+    false,
+    false,
     Threads.SpinLock(),
 )
 
@@ -710,8 +731,8 @@ end
     pool::PersistentPDESWorkerPool,
     engine::ConservativePDESEngine,
     configs::Dict{Int, ZoneConfig},
-    pipeline::Union{Nothing, StatsPipeline},
-    sync_bufs::Union{Nothing, HybridSyncBuffers},
+    use_pipeline::Bool,
+    use_sync_bufs::Bool,
     w_idx::Int,
     eff_workers::Int,
     n_active::Int,
@@ -719,7 +740,9 @@ end
     if w_idx <= n_active
         sm_idx = @inbounds engine.active_sm_buf[w_idx]
         part = @inbounds engine.submodels[sm_idx]
-        _execute_submodel_window!(engine, part, configs; pipeline = pipeline, sync_bufs = sync_bufs)
+        sm_pipe = use_pipeline ? (@inbounds engine.submodel_pipelines[sm_idx]) : nothing
+        sm_sync = use_sync_bufs ? (@inbounds engine.submodel_sync_bufs[sm_idx]) : nothing
+        _execute_submodel_window!(engine, part, configs; pipeline = sm_pipe, sync_bufs = sm_sync)
     end
     if n_active > eff_workers
         while true
@@ -727,7 +750,9 @@ end
             a_idx > n_active && break
             sm_idx2 = @inbounds engine.active_sm_buf[a_idx]
             part2 = @inbounds engine.submodels[sm_idx2]
-            _execute_submodel_window!(engine, part2, configs; pipeline = pipeline, sync_bufs = sync_bufs)
+            sm_pipe2 = use_pipeline ? (@inbounds engine.submodel_pipelines[sm_idx2]) : nothing
+            sm_sync2 = use_sync_bufs ? (@inbounds engine.submodel_sync_bufs[sm_idx2]) : nothing
+            _execute_submodel_window!(engine, part2, configs; pipeline = sm_pipe2, sync_bufs = sm_sync2)
         end
     end
     return nothing
@@ -765,7 +790,7 @@ function _ensure_pdes_pool_workers!(pool::PersistentPDESWorkerPool, target_helpe
                         cfgs = pool.active_configs
                         if eng !== nothing && cfgs !== nothing
                             _run_pdes_worker_share!(
-                                pool, eng, cfgs, pool.active_pipeline, pool.active_sync_bufs,
+                                pool, eng, cfgs, pool.active_use_pipeline, pool.active_use_sync_bufs,
                                 slot.worker_id + 1, pool.eff_workers, pool.n_active_sm,
                             )
                         end
@@ -806,18 +831,84 @@ function _ensure_pdes_pool_workers!(pool::PersistentPDESWorkerPool, target_helpe
     return nothing
 end
 
+@inline function _merge_sync_buffers!(dst::HybridSyncBuffers, src::HybridSyncBuffers)
+    for id in src.pending_departures
+        if !(id in dst.pending_departures)
+            push!(dst.pending_departures, convert(eltype(dst.pending_departures), id))
+        end
+    end
+    return dst
+end
+
+@inline function _prepare_pdes_window_buffers!(
+    engine::ConservativePDESEngine,
+    pipeline::Union{Nothing, StatsPipeline},
+    sync_bufs::Union{Nothing, HybridSyncBuffers},
+)
+    K = length(engine.submodels)
+    if pipeline !== nothing
+        w_done = pipeline.warmup.complete
+        @inbounds for sm_id in 1:K
+            sm_p = engine.submodel_pipelines[sm_id]
+            reset_delta!(sm_p)
+            sm_p.warmup.complete = w_done
+            sm_p.warmup_queue.complete = w_done
+        end
+    end
+    if sync_bufs !== nothing
+        n_agents = length(sync_bufs.d_agent_in_service)
+        @inbounds for sm_id in 1:K
+            sm_sb = engine.submodel_sync_bufs[sm_id]
+            if length(sm_sb.d_agent_in_service) != n_agents
+                sm_sb = HybridSyncBuffers(max(1, n_agents))
+                engine.submodel_sync_bufs[sm_id] = sm_sb
+            end
+            if n_agents > 0
+                copyto!(sm_sb.d_agent_in_service, sync_bufs.d_agent_in_service)
+            end
+            empty!(sm_sb.pending_departures)
+        end
+    end
+    return nothing
+end
+
+@inline function _reduce_pdes_window_buffers!(
+    engine::ConservativePDESEngine,
+    pipeline::Union{Nothing, StatsPipeline},
+    sync_bufs::Union{Nothing, HybridSyncBuffers},
+)
+    K = length(engine.submodels)
+    if pipeline !== nothing
+        @inbounds for sm_id in 1:K
+            merge!(pipeline, engine.submodel_pipelines[sm_id])
+        end
+        if !pipeline.warmup.complete && pipeline.warmup.mode == WARMUP_FIXED &&
+           pipeline._total_departures_raw >= pipeline.warmup.warmup_n
+            pipeline.warmup.complete = true
+        end
+    end
+    if sync_bufs !== nothing
+        @inbounds for sm_id in 1:K
+            _merge_sync_buffers!(sync_bufs, engine.submodel_sync_bufs[sm_id])
+        end
+    end
+    return nothing
+end
+
 @inline function _dispatch_pdes_window_spin!(
     pool::PersistentPDESWorkerPool,
     engine::ConservativePDESEngine,
     configs::Dict{Int, ZoneConfig},
+    use_pipeline::Bool,
+    use_sync_bufs::Bool,
     eff_workers::Int,
     n_active::Int,
 )
     n_helpers = min(eff_workers - 1, length(pool.slots))
     pool.active_engine = engine
     pool.active_configs = configs
-    pool.active_pipeline = nothing
-    pool.active_sync_bufs = nothing
+    pool.active_use_pipeline = use_pipeline
+    pool.active_use_sync_bufs = use_sync_bufs
     pool.eff_workers = n_helpers + 1
     pool.n_active_sm = n_active
     pool.active_workers = n_helpers
@@ -831,7 +922,7 @@ end
     end
     _wake_pdes_pool!(pool, n_helpers)
 
-    _run_pdes_worker_share!(pool, engine, configs, nothing, nothing, 1, n_helpers + 1, n_active)
+    _run_pdes_worker_share!(pool, engine, configs, use_pipeline, use_sync_bufs, 1, n_helpers + 1, n_active)
 
     @inbounds for i in 1:n_helpers
         s = slots[i]
@@ -920,6 +1011,10 @@ function step_des_engine_until!(
 
             # Phase 2: Execute safe windows across active SubModels (parallel or adaptive serial fallback)
             # Note: Only wake multiple worker threads when >= 2 SubModels actually have ready events!
+            use_pipeline = pipeline !== nothing
+            use_sync_bufs = sync_bufs !== nothing
+            _prepare_pdes_window_buffers!(engine, pipeline, sync_bufs)
+
             if (engine.force_parallel || engine.use_parallel_mode) && engine.n_workers > 1 && n_active_sm >= 2
                 engine.parallel_windows += 1
                 eff_workers = min(engine.n_workers, n_active_sm, Threads.nthreads())
@@ -936,12 +1031,14 @@ function step_des_engine_until!(
                     end
                 end
                 if spin_pool_entered && pool !== nothing && eff_workers >= 2
-                    _dispatch_pdes_window_spin!(pool, engine, configs, eff_workers, n_active_sm)
+                    _dispatch_pdes_window_spin!(pool, engine, configs, use_pipeline, use_sync_bufs, eff_workers, n_active_sm)
                 else
                     Threads.@threads :static for a_idx in 1:n_active_sm
                         local sm_idx = @inbounds active_sm_vec[a_idx]
                         local part = @inbounds engine.submodels[sm_idx]
-                        _execute_submodel_window!(engine, part, configs)
+                        local sm_pipe = use_pipeline ? (@inbounds engine.submodel_pipelines[sm_idx]) : nothing
+                        local sm_sync = use_sync_bufs ? (@inbounds engine.submodel_sync_bufs[sm_idx]) : nothing
+                        _execute_submodel_window!(engine, part, configs; pipeline = sm_pipe, sync_bufs = sm_sync)
                     end
                 end
             else
@@ -950,9 +1047,13 @@ function step_des_engine_until!(
                 for a_idx in 1:n_active_sm
                     local sm_idx = @inbounds active_sm_vec[a_idx]
                     local part = @inbounds engine.submodels[sm_idx]
-                    _execute_submodel_window!(engine, part, configs)
+                    local sm_pipe = use_pipeline ? (@inbounds engine.submodel_pipelines[sm_idx]) : nothing
+                    local sm_sync = use_sync_bufs ? (@inbounds engine.submodel_sync_bufs[sm_idx]) : nothing
+                    _execute_submodel_window!(engine, part, configs; pipeline = sm_pipe, sync_bufs = sm_sync)
                 end
             end
+
+            _reduce_pdes_window_buffers!(engine, pipeline, sync_bufs)
 
             win_events = 0
             for sm in engine.submodels
@@ -984,7 +1085,11 @@ function step_des_engine_until!(
                 end
                 sm = engine.submodels[best_sm]
                 sm.safe_horizon_ps = sm.local_next_ps
-                _execute_submodel_window!(engine, sm, configs)
+                _prepare_pdes_window_buffers!(engine, pipeline, sync_bufs)
+                sm_pipe = use_pipeline ? (@inbounds engine.submodel_pipelines[best_sm]) : nothing
+                sm_sync = use_sync_bufs ? (@inbounds engine.submodel_sync_bufs[best_sm]) : nothing
+                _execute_submodel_window!(engine, sm, configs; pipeline = sm_pipe, sync_bufs = sm_sync)
+                _reduce_pdes_window_buffers!(engine, pipeline, sync_bufs)
                 step_events += sm.events_in_window
                 engine.total_events += sm.events_in_window
             end
@@ -995,8 +1100,8 @@ function step_des_engine_until!(
             pool.active_workers = 0
             pool.active_engine = nothing
             pool.active_configs = nothing
-            pool.active_pipeline = nothing
-            pool.active_sync_bufs = nothing
+            pool.active_use_pipeline = false
+            pool.active_use_sync_bufs = false
             unlock(pool.lock)
         end
     end

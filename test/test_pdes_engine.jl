@@ -344,4 +344,74 @@ using SimDES
         end
     end
 
+    @testset "Serial vs Conservative PDES Pipeline & SyncBuffer Equivalence + Zero-Alloc Guard" begin
+        function run_tandem_engine(use_pdes::Bool, K::Int)
+            world = SimWorld(seed = 20263, use_zone_rngs = true, use_partitioned_entity_ids = true)
+            c1 = ZoneConfig(id=1, num_servers=1, service_dist=exponential_service(3.0),
+                            arrival_rate=1.5, routing=FixedRoute(2))
+            c2 = ZoneConfig(id=2, num_servers=1, service_dist=exponential_service(3.0),
+                            routing=FixedRoute(3))
+            c3 = ZoneConfig(id=3, num_servers=1, service_dist=exponential_service(3.0),
+                            routing=FixedRoute(4))
+            c4 = ZoneConfig(id=4, num_servers=1, service_dist=exponential_service(3.0),
+                            routing=ExitSystem())
+            configs = Dict(1 => c1, 2 => c2, 3 => c3, 4 => c4)
+            build_world!(world, c1, c2, c3, c4)
+            world.stats.warmup_complete = true
+            for z in 1:4; world.zone_stats[z].warmup_complete = true; end
+            s0 = SimStats(); s0.warmup_complete = true; world.zone_stats[0] = s0
+            for (u, v) in ((1,2), (2,3), (3,4))
+                set_wire_delay!(world, u, v, 0.5)
+            end
+            fel = FutureEventList(deterministic_mode = true)
+            t1 = rand(get_zone_rng(world, 1), Exponential(1.0 / 1.5))
+            schedule!(fel, EntityArrival(new_entity_id!(world, 1), 1, t1), t1)
+
+            pipe = StatsPipeline(warmup=WARMUP_NONE)
+            sync = HybridSyncBuffers(16)
+            engine = if use_pdes
+                parts = K == 2 ? [[1, 2], [3, 4]] : [[1], [2], [3], [4]]
+                ConservativePDESEngine(world, configs, parts; initial_fel = fel, n_workers = K, force_parallel = K > 1)
+            else
+                SerialDESEngine(fel; deterministic_mode = true)
+            end
+            step_des_engine_until!(engine, world, configs, 200.0; pipeline=pipe, sync_bufs=sync)
+            sm = sim_summary(pipe)
+            return (sm=sm, n_dep_buf=length(sync.pending_departures))
+        end
+
+        res_serial = run_tandem_engine(false, 1)
+        res_k2     = run_tandem_engine(true, 2)
+        res_k4     = run_tandem_engine(true, 4)
+
+        for res in (res_k2, res_k4)
+            @test res.sm.total_arrivals == res_serial.sm.total_arrivals
+            @test res.sm.total_departures == res_serial.sm.total_departures
+            @test isapprox(res.sm.W, res_serial.sm.W; rtol=1e-10)
+            @test isapprox(res.sm.Wq, res_serial.sm.Wq; rtol=1e-10)
+            @test isapprox(res.sm.L, res_serial.sm.L; rtol=1e-10)
+            @test isapprox(res.sm.utilization, res_serial.sm.utilization; rtol=1e-10)
+            @test isapprox(res.sm.availability, res_serial.sm.availability; rtol=1e-10)
+            @test res.n_dep_buf == res_serial.n_dep_buf
+        end
+
+        # Zero-alloc steady-state M/M/1 SerialDESEngine check
+        function _measure_serial_allocs()
+            w_perf = SimWorld(seed = 99, use_zone_rngs = true, use_partitioned_entity_ids = true)
+            cfg_perf = ZoneConfig(id=1, num_servers=1, service_dist=exponential_service(2.0), arrival_rate=1.0)
+            cfgs_perf = Dict(1 => cfg_perf)
+            build_world!(w_perf, cfg_perf)
+            w_perf.stats.warmup_complete = true
+            w_perf.zone_stats[1].warmup_complete = true
+            s0 = SimStats(); s0.warmup_complete = true; w_perf.zone_stats[0] = s0
+            f_perf = FutureEventList(deterministic_mode = true)
+            t0 = rand(get_zone_rng(w_perf, 1), Exponential(1.0))
+            schedule!(f_perf, EntityArrival(new_entity_id!(w_perf, 1), 1, t0), t0)
+            eng_perf = SerialDESEngine(f_perf; deterministic_mode = true)
+            step_des_engine_until!(eng_perf, w_perf, cfgs_perf, 100.0)
+            return @allocated step_des_engine_until!(eng_perf, w_perf, cfgs_perf, 120.0)
+        end
+        @test _measure_serial_allocs() == 0
+    end
+
 end

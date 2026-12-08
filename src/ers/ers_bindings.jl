@@ -43,6 +43,7 @@ export register_handler!, schedule_local!, schedule_sync!, cancel_event!
 export current_sync_sender, current_sync_target, last_callback_error, clear_callback_error!
 export requested_worker_count, effective_worker_count, MIN_ERS_WORKERS
 export simulation_speed_over_realtime
+export registered_ers_type_names
 export ERSLogEntry, ers_log_entries, clear_ers_logs!, ers_log_file_path, record_ers_log!, set_ers_log_level!
 export to_ticks, from_ticks
 export send_entity!, receive_entity!
@@ -1135,6 +1136,25 @@ end
 
 @inline _cstr_readonly(p::Ptr{UInt8})::String = p == C_NULL ? "" : unsafe_string(p)
 
+const _REGISTERED_ERS_TYPES = String[]
+const _REGISTERED_ERS_TYPES_LOCK = ReentrantLock()
+
+function registered_ers_type_names()::Vector{String}
+    lock(_REGISTERED_ERS_TYPES_LOCK) do
+        return copy(_REGISTERED_ERS_TYPES)
+    end
+end
+
+function _record_registered_ers_type!(name::AbstractString)
+    sname = String(strip(name))
+    isempty(sname) && return
+    lock(_REGISTERED_ERS_TYPES_LOCK) do
+        if !(sname in _REGISTERED_ERS_TYPES)
+            push!(_REGISTERED_ERS_TYPES, sname)
+        end
+    end
+end
+
 """
     register_type_info!(T; name = string(nameof(T)), read_only_fields = Set{Symbol}()) -> Ptr{Cvoid}
 
@@ -1148,7 +1168,10 @@ function register_type_info!(
 )::Ptr{Cvoid} where {T}
     _require_init()
     existing = ERS_TypeRegistry_GetTypeByName(name)
-    existing != C_NULL && return existing
+    if existing != C_NULL
+        _record_registered_ers_type!(name)
+        return existing
+    end
     ti = ERS_TypeRegistry_RegisterStruct(name)
     ti == C_NULL && error("ERS_TypeRegistry_RegisterStruct failed for '$name'")
     for i in 1:fieldcount(T)
@@ -1159,6 +1182,7 @@ function register_type_info!(
         ro = fn in read_only_fields
         ERS_TypeInfo_AddField(ti, String(fn), bt, off, ro)
     end
+    _record_registered_ers_type!(name)
     return ti
 end
 

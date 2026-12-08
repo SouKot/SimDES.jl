@@ -78,6 +78,21 @@ function dispatch! end
 @inline _record_uptime_optional!(p::StatsPipeline, dt::Float64) =
     (record_uptime!(p, dt); nothing)
 
+@inline _record_downtime_optional!(::Nothing, ::Float64) = nothing
+@inline _record_downtime_optional!(p::StatsPipeline, dt::Float64) =
+    (record_downtime!(p, dt); nothing)
+
+@inline function _remove_in_service!(zone::ZoneState, entity_id::UInt64)
+    in_svc = zone.in_service
+    @inbounds for i in eachindex(in_svc)
+        if in_svc[i][1] == entity_id
+            deleteat!(in_svc, i)
+            return true
+        end
+    end
+    return false
+end
+
 @inline _mark_departure_optional!(::Nothing, ::UInt64) = nothing
 @inline function _mark_departure_optional!(sync_bufs::HybridSyncBuffers, entity_id::UInt64)
     id = Int(entity_id)
@@ -212,6 +227,9 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                              PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.zone_id), Int32(0), UInt32(0), e.entity_id, UInt64(0), t_done, 0.0),
                              t_done,
                          )
+                if !halted
+                    push!(zone.in_service, (e.entity_id, t_done, cev_id))
+                end
                 if zone.is_conveyor || cmode !== :free_flow || world.has_conveyor_zones || !isempty(world.entity_kinematics)
                     plen = zone.path_length
                     spd  = zone.nominal_speed
@@ -274,13 +292,17 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
     else
         lossless ? _outlet_wait(world, configs, e.station_id, cfg, t) : 0.0
     end
-    if zone.infeed_held
+    if zone.infeed_held || zone.is_paused
         _hold_outlet!(world, fel, configs, e.entity_id, e.station_id, cfg, cmode, 0.5, t)
         return
     end
     if outlet_wait > 0.0
         _hold_outlet!(world, fel, configs, e.entity_id, e.station_id, cfg, cmode, outlet_wait, t)
         return
+    end
+
+    if !isempty(zone.in_service)
+        _remove_in_service!(zone, e.entity_id)
     end
 
     # ── Record departure stats and route/remove entity
@@ -349,8 +371,23 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
         end
     end
 
-    # ── Serve next in queue (if any)
-    if zone.queue_length > 0
+    # ── Serve preempted work first, then next in queue (if any)
+    if !isempty(zone.preempted)
+        next_id, rem_t = popfirst!(zone.preempted)
+        next_agent = get_des_agent(world, next_id)
+        if next_agent !== nothing
+            world.des_agents[next_id] = DESAgent(next_agent.arrival_time,
+                                                  next_agent.current_zone,
+                                                  next_agent.priority, t)
+        end
+        t_done = t + max(0.0, rem_t)
+        cev_id = schedule_packed!(
+            fel,
+            PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.station_id), Int32(0), UInt32(0), next_id, UInt64(0), t_done, 0.0),
+            t_done,
+        )
+        push!(zone.in_service, (next_id, t_done, cev_id))
+    elseif zone.queue_length > 0
         zone.queue_length -= 1
         next_id = _dequeue_next_entity!(world, zone, cfg)
         next_agent = get_des_agent(world, next_id)
@@ -365,6 +402,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                 PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.station_id), Int32(0), UInt32(0), next_id, UInt64(0), t_done, 0.0),
                 t_done,
             )
+            push!(zone.in_service, (next_id, t_done, cev_id))
             if cmode === :accumulating || world.has_conveyor_zones || !isempty(world.entity_kinematics)
                 plen = zone.path_length
                 spd  = zone.nominal_speed
@@ -411,9 +449,16 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
 
     _update_time_averages!(world, zone, e.resource_id, t; pipeline=pipeline)
 
-    # Reduce effective server count (minimum 0)
-    zone.busy_servers = max(0, zone.busy_servers - 1)
-    zone.num_servers  = max(0, zone.num_servers - 1)
+    # Preempt in-flight service if all operational servers were busy
+    if zone.busy_servers >= zone.num_servers && zone.busy_servers > 0
+        if !isempty(zone.in_service)
+            eid, finish_t, ev_id = pop!(zone.in_service)
+            cancel!(fel, ev_id)
+            push!(zone.preempted, (eid, max(0.0, finish_t - t)))
+        end
+        zone.busy_servers = max(0, zone.busy_servers - 1)
+    end
+    zone.num_servers = max(0, zone.num_servers - 1)
 
     # Schedule repair using BernoulliFailure repair rate β
     if cfg.failures isa BernoulliFailure
@@ -427,7 +472,7 @@ end
 """
     dispatch!(world, fel, configs, rng, e::ScheduledChange{:Repair}, t)
 
-Restore one server after a machine repair; serve a waiting entity if any.
+Restore one server after a machine repair; resume preempted work or serve a waiting entity.
 Reschedules the next machine failure using `cfg.failures::BernoulliFailure` rate α.
 """
 function dispatch!(world::SimWorld, fel::FutureEventList,
@@ -443,8 +488,17 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
 
     zone.num_servers += 1   # restore one server
 
-    # If a waiting entity exists and a server slot freed, start serving
-    if zone.queue_length > 0 && zone.busy_servers < zone.num_servers
+    if !isempty(zone.preempted) && zone.busy_servers < zone.num_servers
+        eid, rem_t = popfirst!(zone.preempted)
+        zone.busy_servers += 1
+        t_done = t + rem_t
+        cev_id = schedule_packed!(
+            fel,
+            PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.zone_id), Int32(0), UInt32(0), eid, UInt64(0), t_done, 0.0),
+            t_done,
+        )
+        push!(zone.in_service, (eid, t_done, cev_id))
+    elseif zone.queue_length > 0 && zone.busy_servers < zone.num_servers
         zone.queue_length -= 1
         zone.busy_servers += 1
         next_id = _dequeue_next_entity!(world, zone, cfg)
@@ -454,8 +508,13 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
                                                   next_agent.current_zone,
                                                   next_agent.priority, t)
             service_time = _sample_zone_service(zone, cfg, zrng)
-            schedule!(fel, ProcessComplete(next_id, e.zone_id, t + service_time),
-                      t + service_time)
+            t_done = t + service_time
+            cev_id = schedule_packed!(
+                fel,
+                PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(e.zone_id), Int32(0), UInt32(0), next_id, UInt64(0), t_done, 0.0),
+                t_done,
+            )
+            push!(zone.in_service, (next_id, t_done, cev_id))
         end
     end
 
@@ -472,19 +531,55 @@ end
 # Fire & BMS Multi-Physics Interlocks (Phase P4)
 # ─────────────────────────────────────────────────────────────────────────────
 
-function _enqueue_control_bindings!(world::SimWorld, fel::FutureEventList,
-                                    zone_id::Int, triggered::Vector{SimCore.ActuatorBinding}, t::Float64)
+"""
+    enqueue_control_bindings!(world, triggered, t; fel=nothing, zone_id=0)
+
+Translate matured `SimCore.ActuatorBinding` actions into `SimCore.FluidCommand`s on
+`world.fluid_commands` and apply or schedule `:open_door` egress unlatching consistently across
+all DES engines (`:serial`, `:pdes`, `:ers`).
+"""
+function enqueue_control_bindings!(
+    world::SimWorld,
+    triggered::Vector{SimCore.ActuatorBinding},
+    t::Float64;
+    fel::Union{Nothing, FutureEventList} = nothing,
+    zone_id::Int = 0,
+)
     for b in triggered
-        op = (b.action === :start_fan && b.float_arg <= 0.0) ? SimCore.OP_OPEN_VENT : SimCore.actuator_action_to_opcode(b.action)
+        op = SimCore.actuator_action_to_opcode(b.action)
+        is_start_fan = (b.action === :start_fan || b.action === :activate_fan)
         if op !== nothing
-            f_arg = b.action === :stop_fan ? 0.0 : b.float_arg
+            f_arg = if b.action === :stop_fan
+                0.0
+            elseif is_start_fan && b.float_arg <= 0.0
+                -1.0
+            else
+                b.float_arg
+            end
             push!(world.fluid_commands, SimCore.FluidCommand(op, b.target_id, 0, f_arg, t))
         end
-        if b.action === :open_door
-            schedule!(fel, ScheduledChange{:OpenDoor}(zone_id, t), t)
+        if b.action === :open_door || b.action === :unlatch_gate
+            if fel !== nothing && zone_id > 0
+                schedule!(fel, ScheduledChange{:OpenDoor}(zone_id, t), t)
+            elseif haskey(world.zone_states, zone_id)
+                zone = get_zone(world, zone_id)
+                unlatched_cap = Int(SimCore.get_zone_attribute(world, zone_id, "_unlatched_capacity", 0))
+                zone.num_servers = max(1, zone.num_servers, unlatched_cap)
+                SimCore.set_zone_attribute!(world, zone_id, "_gate_unlatched", true)
+            end
+        elseif b.action === :latch_gate && haskey(world.zone_states, zone_id)
+            latched_cap = Int(SimCore.get_zone_attribute(world, zone_id, "_latched_capacity", 1))
+            zone = get_zone(world, zone_id)
+            zone.num_servers = max(1, latched_cap)
+            SimCore.set_zone_attribute!(world, zone_id, "_gate_unlatched", false)
         end
     end
     return nothing
+end
+
+function _enqueue_control_bindings!(world::SimWorld, fel::FutureEventList,
+                                    zone_id::Int, triggered::Vector{SimCore.ActuatorBinding}, t::Float64)
+    return enqueue_control_bindings!(world, triggered, t; fel = fel, zone_id = zone_id)
 end
 
 function _process_control_network_step!(world::SimWorld, fel::FutureEventList,
@@ -559,7 +654,39 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
     if haskey(world.zone_states, zone_id)
         zone = get_zone(world, zone_id)
         _update_time_averages!(world, zone, zone_id, t; pipeline=pipeline)
-        zone.num_servers = max(1, zone.num_servers)
+        unlatched_cap = Int(SimCore.get_zone_attribute(world, zone_id, "_unlatched_capacity", 0))
+        zone.num_servers = max(1, zone.num_servers, unlatched_cap)
+        SimCore.set_zone_attribute!(world, zone_id, "_gate_unlatched", true)
+        emerg_tau = Float64(SimCore.get_zone_attribute(world, zone_id, "_emergency_service_time", 0.0))
+        if emerg_tau > 0.0
+            SimCore.set_zone_attribute!(world, zone_id, "_active_service_time", emerg_tau)
+            if haskey(configs, zone_id)
+                old_cfg = configs[zone_id]
+                configs[zone_id] = ZoneConfig(
+                    old_cfg.id,
+                    zone.num_servers,
+                    max(old_cfg.capacity, zone.num_servers),
+                    deterministic_service(emerg_tau),
+                    old_cfg.arrival,
+                    old_cfg.lookahead,
+                    old_cfg.downstream,
+                    old_cfg.routing,
+                    old_cfg.queue_discipline,
+                    old_cfg.failures,
+                    old_cfg.fork_join,
+                    old_cfg.custom_discipline,
+                    old_cfg.intake_mode,
+                    old_cfg.conveyor_mode,
+                    old_cfg.conveyor_pitch,
+                    old_cfg.conveyor_index_interval,
+                    old_cfg.process_mode,
+                    old_cfg.path_length,
+                    old_cfg.nominal_speed,
+                    old_cfg.is_conveyor,
+                    old_cfg.conveyor_gap,
+                )
+            end
+        end
     end
 end
 
@@ -824,9 +951,14 @@ function _update_time_averages!(world::SimWorld, zone::ZoneState, zone_id::Int, 
             _record_idle_optional!(pipeline, dt)
         end
 
-        # Availability: only accrue when at least one server is operational.
-        if zone.num_servers > 0
-            _record_uptime_optional!(pipeline, dt)
+        # Availability: record fractional uptime and downtime against nominal server capacity.
+        nom = max(1, zone.nominal_servers)
+        frac_up = clamp(zone.num_servers / nom, 0.0, 1.0)
+        if frac_up > 0.0
+            _record_uptime_optional!(pipeline, frac_up * dt)
+        end
+        if frac_up < 1.0
+            _record_downtime_optional!(pipeline, (1.0 - frac_up) * dt)
         end
 
         # Per-zone stats (via dense vector on SimWorld when zone_id > 0).
@@ -1255,6 +1387,9 @@ function _handle_fork!(world::SimWorld, fel::FutureEventList,
     n_tasks = length(fj_cfg.sub_zones)
     # Register join barrier: (total_tasks, completed=0, system_entry_time)
     world.join_barriers[e.entity_id] = (n_tasks, 0, t)
+    if fj_cfg.final_zone > 0
+        world.join_final_zones[e.entity_id] = fj_cfg.final_zone
+    end
 
     for sub_zone_id in fj_cfg.sub_zones
         sub_id = new_entity_id!(world, e.zone_id)
@@ -1268,7 +1403,7 @@ end
     _handle_join!(world, fel, configs, rng, sub_entity_id, t)
 
 Join: decrement join barrier counter for the parent entity.
-When all sub-tasks complete, record total fork-join sojourn time.
+When all sub-tasks complete, route to `final_zone` if configured, otherwise record terminal sojourn.
 """
 function _handle_join!(world::SimWorld, fel::FutureEventList,
                         configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
@@ -1283,14 +1418,19 @@ function _handle_join!(world::SimWorld, fel::FutureEventList,
     total, done, entry_t = barrier
     done += 1
     if done >= total
-        # All sub-tasks complete — record total fork-join sojourn
-        join_sojourn = t - entry_t
-        record_arrival!(world.stats)    # count this as one order arrival
-        _record_arrival_optional!(pipeline)
-        record_departure!(world.stats, 0.0, join_sojourn)   # Wq=0 for fork-join
-        _record_departure_optional!(pipeline, 0.0, join_sojourn)
+        final_zone = pop!(world.join_final_zones, parent_id, 0)
         delete!(world.join_barriers, parent_id)
-        delete!(world.entry_times, parent_id)   # clean up entry_times
+        if final_zone > 0
+            schedule!(fel, EntityArrival(parent_id, final_zone, t, 0, false), t)
+        else
+            # All sub-tasks complete at terminal join — record total fork-join sojourn
+            join_sojourn = t - entry_t
+            record_arrival!(world.stats)    # count this as one order arrival
+            _record_arrival_optional!(pipeline)
+            record_departure!(world.stats, 0.0, join_sojourn)   # Wq=0 for fork-join
+            _record_departure_optional!(pipeline, 0.0, join_sojourn)
+            delete!(world.entry_times, parent_id)   # clean up entry_times
+        end
     else
         world.join_barriers[parent_id] = (total, done, entry_t)
     end
@@ -2148,7 +2288,8 @@ function apply_hook_commands!(
                 arr_t = ag !== nothing ? ag.arrival_time : t
                 prio  = ag !== nothing ? ag.priority : 0
                 world.des_agents[uid] = DESAgent(arr_t, zid, prio, t)
-                schedule!(fel, ProcessComplete(uid, zid, t + dur), t + dur)
+                cev_id = schedule!(fel, ProcessComplete(uid, zid, t + dur), t + dur)
+                push!(zs.in_service, (uid, t + dur, cev_id))
             end
 
         elseif op == SimCore.OP_COMPLETE_SERVICE
@@ -2353,20 +2494,330 @@ function apply_hook_commands!(
 
         elseif op in (SimCore.OP_SET_FIRE_HRR, SimCore.OP_EXTINGUISH_FIRE,
                       SimCore.OP_SET_VENT_FLOW, SimCore.OP_OPEN_VENT,
-                      SimCore.OP_CLOSE_VENT, SimCore.OP_ACTIVATE_SUPPRESSION)
+                      SimCore.OP_CLOSE_VENT, SimCore.OP_ACTIVATE_SUPPRESSION,
+                      SimCore.OP_UNLATCH_GATE, SimCore.OP_LATCH_GATE)
             tid = Int(cmd.target_id)
             pd = world.port_directory
             h1 = SimCore.EntityHandle(Int32(tid), UInt8(1))
-            target_sym = if haskey(pd.handle_to_name, h1)
+            target_sym = if !isempty(cmd.str_arg)
+                Symbol(cmd.str_arg)
+            elseif haskey(pd.handle_to_name, h1)
                 Symbol(pd.handle_to_name[h1])
+            elseif haskey(pd.zone_to_handle, tid) && haskey(pd.handle_to_name, pd.zone_to_handle[tid])
+                Symbol(pd.handle_to_name[pd.zone_to_handle[tid]])
             else
                 h3 = SimCore.EntityHandle(Int32(tid), UInt8(3))
                 haskey(pd.handle_to_name, h3) ? Symbol(pd.handle_to_name[h3]) : Symbol("entity_", tid)
             end
             push!(world.fluid_commands, SimCore.FluidCommand(op, target_sym, tid, cmd.float_arg, t))
+
+        elseif op == SimCore.OP_HOLD_ENTITY
+            uid = UInt64(max(0, cmd.target_id))
+            zid = Int(cmd.int_arg)
+            if uid > 0
+                for (cev, _) in fel.queue
+                    if (cev.packed.kind === EV_PROCESS_COMPLETE || cev.packed.kind === EV_ENTITY_ARRIVAL) && cev.packed.entity_id == uid
+                        cancel!(fel, cev.id)
+                    end
+                end
+                if zid <= 0
+                    ag = get_des_agent(world, uid)
+                    ag !== nothing && (zid = ag.current_zone)
+                end
+                if zid > 0 && haskey(world.zone_states, zid)
+                    zs = world.zone_states[zid]
+                    qidx = findfirst(==(uid), zs.queue)
+                    if qidx !== nothing
+                        deleteat!(zs.queue, qidx)
+                        zs.queue_length = length(zs.queue)
+                    elseif _remove_in_service!(zs, uid)
+                        zs.busy_servers = max(0, zs.busy_servers - 1)
+                    else
+                        ag = get_des_agent(world, uid)
+                        if ag !== nothing && ag.current_zone == zid && ag.service_start_time < Inf && zs.busy_servers > 0
+                            zs.busy_servers = max(0, zs.busy_servers - 1)
+                        end
+                    end
+                end
+                k = get(world.entity_kinematics, uid, nothing)
+                if k !== nothing
+                    k.base_distance = SimCore.kinematics_distance(k, t)
+                    k.last_update_time = t
+                    k.current_speed = 0.0
+                    k.exit_event_id = UInt64(0)
+                end
+                world.held_entities[uid] = zid
+            end
+
+        elseif op == SimCore.OP_RELEASE_ENTITY
+            uid = UInt64(max(0, cmd.target_id))
+            dest_z = Int(cmd.int_arg)
+            prev_z = pop!(world.held_entities, uid, ctx.zone_id)
+            if uid > 0
+                ag = get_des_agent(world, uid)
+                prio = ag !== nothing ? ag.priority : 0
+                if dest_z > 0 && haskey(configs, dest_z)
+                    !isempty(world.entity_kinematics) && delete!(world.entity_kinematics, uid)
+                    world.des_agents[uid] = DESAgent(t, dest_z, prio, Inf)
+                    schedule!(fel, EntityArrival(uid, dest_z, t, prio, false), t)
+                else
+                    resume_z = prev_z > 0 ? prev_z : (ag !== nothing ? ag.current_zone : ctx.zone_id)
+                    if resume_z > 0 && haskey(world.zone_states, resume_z)
+                        world.zone_states[resume_z].busy_servers += 1
+                    end
+                    k = get(world.entity_kinematics, uid, nothing)
+                    if k !== nothing && k.nominal_speed > 0.0
+                        k.last_update_time = t
+                        k.current_speed = k.nominal_speed
+                        rem = max(0.0, k.path_length - k.base_distance)
+                        dt_rem = rem / k.nominal_speed
+                        t_done = t + dt_rem
+                        cev_id = schedule_packed!(
+                            fel,
+                            PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(resume_z), Int32(0), UInt32(0), uid, UInt64(0), t_done, 0.0),
+                            t_done,
+                        )
+                        k.exit_event_id = cev_id
+                        if resume_z > 0 && haskey(world.zone_states, resume_z)
+                            push!(world.zone_states[resume_z].in_service, (uid, t_done, cev_id))
+                        end
+                    elseif resume_z > 0 && haskey(configs, resume_z)
+                        cev_id = schedule_packed!(
+                            fel,
+                            PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(resume_z), Int32(0), UInt32(0), uid, UInt64(0), t, 0.0),
+                            t,
+                        )
+                        if resume_z > 0 && haskey(world.zone_states, resume_z)
+                            push!(world.zone_states[resume_z].in_service, (uid, t, cev_id))
+                        end
+                    end
+                end
+            end
+
+        elseif op == SimCore.OP_PREEMPT_SERVER
+            zid = Int(cmd.target_id)
+            if zid > 0 && haskey(world.zone_states, zid)
+                zs = world.zone_states[zid]
+                if !isempty(zs.in_service)
+                    best_idx = length(zs.in_service)
+                    best_prio = typemax(Int)
+                    for idx in length(zs.in_service):-1:1
+                        cand_uid = zs.in_service[idx][1]
+                        cand_ag = get_des_agent(world, cand_uid)
+                        cand_p = cand_ag !== nothing ? cand_ag.priority : 0
+                        if cand_p < best_prio
+                            best_prio = cand_p
+                            best_idx = idx
+                        end
+                    end
+                    eid, finish_t, ev_id = zs.in_service[best_idx]
+                    deleteat!(zs.in_service, best_idx)
+                    ev_id != 0 && cancel!(fel, ev_id)
+                    push!(zs.preempted, (eid, max(0.0, finish_t - t)))
+                    zs.busy_servers = max(0, zs.busy_servers - 1)
+                end
+            end
+
+        elseif op == SimCore.OP_SET_DISTANCE
+            uid = UInt64(max(0, cmd.target_id))
+            k = get(world.entity_kinematics, uid, nothing)
+            if k !== nothing
+                if k.exit_event_id != 0
+                    cancel!(fel, k.exit_event_id)
+                    k.exit_event_id = UInt64(0)
+                end
+                k.base_distance = clamp(cmd.float_arg, 0.0, k.path_length)
+                k.last_update_time = t
+                cmode = SimCore.get_zone_attribute(world, k.zone_id, "_conveyor_mode", :free_flow)
+                if cmode === :accumulating && haskey(configs, k.zone_id)
+                    _recompute_accumulating_conveyor!(world, fel, configs, k.zone_id, configs[k.zone_id], t)
+                elseif k.current_speed > 0.0
+                    rem = max(0.0, k.path_length - k.base_distance)
+                    dt_rem = rem / k.current_speed
+                    t_done = t + dt_rem
+                    k.exit_event_id = schedule_packed!(
+                        fel,
+                        PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(k.zone_id), Int32(0), UInt32(0), uid, UInt64(0), t_done, 0.0),
+                        t_done,
+                    )
+                end
+            end
+
+        elseif op == SimCore.OP_SEIZE_CAPACITY
+            zid = Int(cmd.target_id)
+            units = max(1, Int(cmd.int_arg))
+            if zid > 0 && haskey(world.zone_states, zid)
+                zs = world.zone_states[zid]
+                if zs.busy_servers + units <= zs.num_servers
+                    zs.busy_servers += units
+                end
+            end
+
+        elseif op == SimCore.OP_RELEASE_CAPACITY
+            zid = Int(cmd.target_id)
+            units = max(1, Int(cmd.int_arg))
+            if zid > 0 && haskey(world.zone_states, zid)
+                zs = world.zone_states[zid]
+                zs.busy_servers = max(0, zs.busy_servers - units)
+                if haskey(configs, zid)
+                    cfg = _get_zone_cfg(world, zs, configs, zid)
+                    _update_time_averages!(world, zs, zid, t)
+                    while zs.busy_servers < zs.num_servers
+                        if !isempty(zs.preempted)
+                            next_id, rem_t = popfirst!(zs.preempted)
+                            zs.busy_servers += 1
+                            next_agent = get_des_agent(world, next_id)
+                            if next_agent !== nothing
+                                world.des_agents[next_id] = DESAgent(next_agent.arrival_time,
+                                                                      next_agent.current_zone,
+                                                                      next_agent.priority, t)
+                            end
+                            t_done = t + max(0.0, rem_t)
+                            cev_id = schedule_packed!(
+                                fel,
+                                PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(zid), Int32(0), UInt32(0), next_id, UInt64(0), t_done, 0.0),
+                                t_done,
+                            )
+                            push!(zs.in_service, (next_id, t_done, cev_id))
+                        elseif zs.queue_length > 0
+                            zs.queue_length -= 1
+                            zs.busy_servers += 1
+                            next_id = _dequeue_next_entity!(world, zs, cfg)
+                            next_agent = get_des_agent(world, next_id)
+                            if next_agent !== nothing
+                                world.des_agents[next_id] = DESAgent(next_agent.arrival_time,
+                                                                      next_agent.current_zone,
+                                                                      next_agent.priority, t)
+                            end
+                            st = _compute_service_duration!(world, zs, rng, zid, next_id, cfg)
+                            t_done = t + st
+                            cev_id = schedule_packed!(
+                                fel,
+                                PackedEvent(EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(zid), Int32(0), UInt32(0), next_id, UInt64(0), t_done, 0.0),
+                                t_done,
+                            )
+                            push!(zs.in_service, (next_id, t_done, cev_id))
+                        else
+                            break
+                        end
+                    end
+                    if zs.busy_servers < zs.num_servers && !isempty(world.port_directory.wires)
+                        _try_pull_from_upstream_queues!(world, fel, configs, rng, zid, zs, cfg, t)
+                    end
+                    if world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics)
+                        _release_upstream!(world, fel, configs, zid, t)
+                    end
+                end
+            end
+
+        elseif op == SimCore.OP_SET_PROCESS_MODE
+            zid = Int(cmd.target_id)
+            if zid > 0
+                SimCore.set_zone_attribute!(world, zid, "_process_mode", cmd.sym_arg)
+                zs = get_zone_or_nothing(world, zid)
+                zs !== nothing && (zs.process_mode = cmd.sym_arg)
+            end
+
+        elseif op == SimCore.OP_CANCEL_ALL_EVENTS
+            zid = Int(cmd.target_id)
+            evs = get(world.active_user_events, zid, nothing)
+            if evs !== nothing
+                for eid in evs
+                    cancel!(fel, eid)
+                end
+                empty!(evs)
+            end
+
+        elseif op == SimCore.OP_NONE
+            # Deliberate no-op
+
+        elseif op == SimCore.OP_ROUTE_TO_ZONE || op == SimCore.OP_ROUTE_TO_PORT || op == SimCore.OP_EXIT_SYSTEM
+            uid = cmd.target_id > 0 ? UInt64(cmd.target_id) : ctx.entity_id
+            if uid > 0
+                if op == SimCore.OP_EXIT_SYSTEM
+                    world.entity_route_overrides[uid] = -1
+                elseif cmd.int_arg > 0
+                    world.entity_route_overrides[uid] = Int(cmd.int_arg)
+                end
+            end
+
+        elseif op in (SimCore.OP_SET_AGENT_GOAL, SimCore.OP_SET_AGENT_SPEED,
+                      SimCore.OP_TRIGGER_EVACUATION, SimCore.OP_RELEASE_FROM_QUEUE,
+                      SimCore.OP_SET_FLOW_OVERRIDE, SimCore.OP_TRIGGER_BOUNDARY_EVENT,
+                      SimCore.OP_SET_AGENT_FLAG, SimCore.OP_SET_AGENT_TRAIT)
+            push!(world.crowd_commands, cmd)
+
+        elseif op in (SimCore.OP_SHOW_AGENT_BUBBLE, SimCore.OP_SHOW_AGENT_PATH,
+                      SimCore.OP_SET_FLUID_COLORMAP, SimCore.OP_SET_SMOKE_OPACITY,
+                      SimCore.OP_TOGGLE_FLUID_SLICE, SimCore.OP_FLASH_ALARM_BEACON,
+                      SimCore.OP_FOCUS_CAMERA_ON, SimCore.OP_SET_HUD_BANNER,
+                      SimCore.OP_SIGNAL_PULSE)
+            push!(world.visual_fx_commands, cmd)
+
+        else
+            push!(world.hook_errors, Dict{String, Any}(
+                "source" => "dispatch",
+                "op" => string(op),
+                "element_id" => ctx.element_id,
+                "t" => t,
+                "message" => "Unsupported HookOpCode: $(op)",
+            ))
         end
     end
     empty!(ctx.commands)
+    return nothing
+end
+
+"""
+    pause_zone!(world::SimWorld, zid::Int, t::Float64)
+
+Pause a conveyor or processing zone at time `t`, freezing active kinematics.
+"""
+function pause_zone!(world::SimWorld, zid::Int, t::Float64)
+    zs = get_zone_or_nothing(world, zid)
+    zs === nothing && return nothing
+    zs.is_paused && return nothing
+    zs.is_paused = true
+    zs.paused_at = t
+    for (_, k) in world.entity_kinematics
+        if k.zone_id == zid
+            k.base_distance = kinematics_distance(k, t)
+            k.base_time = t
+            k.current_speed = 0.0
+        end
+    end
+    return nothing
+end
+
+"""
+    resume_zone!(world::SimWorld, fel::FutureEventList, configs::Dict{Int,ZoneConfig}, zid::Int, t::Float64)
+
+Resume a paused conveyor or processing zone at time `t`, rescheduling remaining travel times.
+"""
+function resume_zone!(world::SimWorld, fel::FutureEventList, configs::Dict{Int,ZoneConfig}, zid::Int, t::Float64)
+    zs = get_zone_or_nothing(world, zid)
+    zs === nothing && return nothing
+    zs.is_paused || return nothing
+    zs.is_paused = false
+    zs.paused_at = -1.0
+    for (uid, k) in world.entity_kinematics
+        if k.zone_id == zid
+            if k.exit_event_id != UInt64(0)
+                cancel!(fel, k.exit_event_id)
+                k.exit_event_id = UInt64(0)
+            end
+            spd = k.nominal_speed > 0.0 ? k.nominal_speed : zs.nominal_speed
+            k.current_speed = spd
+            k.base_time = t
+            rem = max(0.0, k.path_length - k.base_distance)
+            dt = spd > 0.0 ? rem / spd : 0.0
+            k.exit_event_id = schedule!(fel, ProcessComplete(uid, zid, t + dt), t + dt)
+        end
+    end
+    if haskey(configs, zid)
+        zs.is_conveyor && _wake_feeder!(world, fel, zid, zs, configs[zid], t)
+        _release_upstream!(world, fel, configs, zid, t)
+    end
     return nothing
 end
 

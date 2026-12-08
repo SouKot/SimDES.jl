@@ -277,19 +277,21 @@ end
     end
 
     # ── DES-S-04: M/M/c (c=4, λ=8, μ=3, ρ/server=0.667) ────────────────────
-    @testset "DES-S-04: M/M/c c=4 — utilization≈0.667, Wq < M/M/1" begin
+    @testset "DES-S-04: M/M/c c=4 — Erlang-C Wq & utilization" begin
         λ = 8.0; μ = 3.0; c = 4
-        ρ_per_server = λ / (c * μ)   # = 2/3 ≈ 0.667
+        a = λ / μ
+        ρ_per_server = a / c   # = 2/3 ≈ 0.6667
 
-        stats = run_mmc!(λ, μ, c; n_arrivals=20_000, seed=42)
+        # Exact Erlang-C analytical benchmark
+        inv_p0 = sum(a^k / factorial(k) for k in 0:(c - 1)) + a^c / (factorial(c) * (1.0 - ρ_per_server))
+        p_wait = (a^c / (factorial(c) * (1.0 - ρ_per_server))) / inv_p0
+        Wq_theory = p_wait / (c * μ - λ)
+
+        stats = run_mmc!(λ, μ, c; n_arrivals=60_000, seed=42)
         sm    = sim_summary(stats)
 
-        # Per-server utilization ≈ ρ/server (±8%)
-        @test abs(sm.utilization - ρ_per_server) < 0.08
-
-        # Wq of M/M/c should be < M/M/1 at same per-server ρ (c servers share load)
-        stats_mm1 = run_mm1!(μ*ρ_per_server, μ; n_arrivals=20_000, seed=42)
-        @test sm.Wq < sim_summary(stats_mm1).Wq + 0.05   # M/M/c Wq ≤ M/M/1 Wq
+        @test abs(sm.utilization - ρ_per_server) < 0.05
+        @test abs(sm.Wq - Wq_theory) / Wq_theory < 0.08
     end
 
     # ── DES-S-05: M/M/1/K (K=5, ρ=1.0) — blocking ≈ 1/6 ────────────────────
@@ -843,24 +845,24 @@ end  # @testset "SimDES"
     end
 
     # ── DES-M-03: Priority Queue (non-preemptive HOL) ────────────────────────
-    @testset "DES-M-03: Priority queue — NP-HOL theory computed" begin
-        r = run_priority!(λ_H=0.3, λ_L=0.5, μ=1.0, n_arrivals=20_000, seed=42)
-        # Non-preemptive theory: Wq_H < Wq_L (key property)
+    @testset "DES-M-03: Priority queue — empirical NP-HOL class waits" begin
+        r = run_priority!(λ_H=0.3, λ_L=0.5, μ=1.0, n_arrivals=60_000, seed=42)
         @test r.Wq_H_theory < r.Wq_L_theory
-        # Server utilisation ≈ ρ_total = 0.8 (±10%)
-        @test abs(r.util - 0.8) < 0.10
-        # Overall Wq should be between Wq_H and Wq_L (mixture)
-        @test r.Wq_overall < r.Wq_L_theory * 1.2   # can't be way above low-priority wait
-        @test r.n_arrivals > 10_000
+        @test abs(r.util - 0.8) < 0.06
+        @test isfinite(r.Wq_H_sim) && isfinite(r.Wq_L_sim)
+        @test abs(r.Wq_H_sim - r.Wq_H_theory) / r.Wq_H_theory < 0.08
+        @test abs(r.Wq_L_sim - r.Wq_L_theory) / r.Wq_L_theory < 0.08
+        @test r.n_arrivals > 40_000
     end
 
     # ── DES-M-04: Machine with Failures ──────────────────────────────────────
-    @testset "DES-M-04: Machine failures — availability ≈ 0.909 (±5%)" begin
-        r = run_with_failures!(λ=1.5, μ=2.0, α=0.1, β=1.0, n_arrivals=20_000, seed=42)
-        # Theory: A = β/(α+β) = 1/(0.1+1) ≈ 0.909
-        @test abs(r.theory_A - 0.909) < 0.01        # theory check
-        @test abs(r.availability - r.theory_A) < 0.10  # simulation within ±10%
-        @test r.total_arrivals > 5_000
+    @testset "DES-M-04: Machine failures — availability ≈ 0.9091 (±0.03)" begin
+        r = run_with_failures!(λ=1.5, μ=2.0, α=0.1, β=1.0, n_arrivals=30_000, seed=42)
+        @test abs(r.theory_A - (1.0 / 1.1)) < 1e-6
+        @test abs(sim_summary(r.pipeline).availability - r.theory_A) < 0.03
+        @test abs(r.availability - r.theory_A) < 0.03
+        @test r.total_departures + r.remaining_in_system == r.total_arrivals
+        @test r.total_arrivals > 10_000
         @test r.W > 0.0
     end
 
@@ -1080,7 +1082,203 @@ end  # @testset "SimDES"
         @test isfinite(sm_open.L)
     end
 
+    @testset "Queue disciplines (LIFO, SPT, EDD) & OP_PAUSE_CONVEYOR/OP_RESUME_CONVEYOR" begin
+        # 1. LIFO: simultaneous burst while server is busy -> LIFO pops last arrival first
+        let rng = MersenneTwister(11)
+            world = SimWorld()
+            fel = FutureEventList()
+            cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(2.0), queue_discipline=LIFO)
+            configs = Dict(1 => cfg)
+            build_world!(world, cfg)
+            clock = SimClock(Inf)
+            for (k, t_arr) in enumerate((0.0, 0.1, 0.2, 0.3))
+                schedule!(fel, EntityArrival(UInt64(k), 1, t_arr), t_arr)
+            end
+            sim_loop!(world, fel, configs, clock, rng; t_end=2.5)
+            # At t=2.5: entity 1 exited at t=2.0, entity 4 (last in) entered service, [3, 2] remain in LIFO order
+            @test world.zone_states[1].queue == UInt64[3, 2]
+            @test world.zone_states[1].busy_servers == 1
+        end
+
+        # 2. SPT: shorter estimated_service enters service before longer queued items
+        let rng = MersenneTwister(12)
+            world = SimWorld()
+            fel = FutureEventList()
+            cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(2.0), queue_discipline=SPT)
+            configs = Dict(1 => cfg)
+            build_world!(world, cfg)
+            clock = SimClock(Inf)
+            SimCore.set_entity_attribute!(world, UInt64(1), "service_time", 2.0)
+            SimCore.set_entity_attribute!(world, UInt64(2), "service_time", 10.0)
+            SimCore.set_entity_attribute!(world, UInt64(3), "service_time", 1.0)
+            SimCore.set_entity_attribute!(world, UInt64(4), "service_time", 5.0)
+            for (k, t_arr) in enumerate((0.0, 0.1, 0.2, 0.3))
+                schedule!(fel, EntityArrival(UInt64(k), 1, t_arr), t_arr)
+            end
+            sim_loop!(world, fel, configs, clock, rng; t_end=2.5)
+            # At t=2.5: entity 1 exited at t=2.0, entity 3 (service_time=1.0) entered service, [4, 2] remain
+            @test world.zone_states[1].queue == UInt64[4, 2]
+        end
+
+        # 3. EDD: earliest due_date enters service first and reduces total tardiness vs FIFO
+        let
+            due_dates = [2.0, 10.0, 3.0, 4.0]
+            function run_edd_or_fifo(disc)
+                rng = MersenneTwister(13)
+                world = SimWorld()
+                fel = FutureEventList()
+                cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(2.0), queue_discipline=disc)
+                configs = Dict(1 => cfg)
+                build_world!(world, cfg)
+                clock = SimClock(Inf)
+                for k in 1:4
+                    SimCore.set_entity_attribute!(world, UInt64(k), "due_date", due_dates[k])
+                    schedule!(fel, EntityArrival(UInt64(k), 1, 0.05 * (k - 1)), 0.05 * (k - 1))
+                end
+                eng = SerialDESEngine(fel)
+                step_des_engine_until!(eng, world, configs, 2.5; rng=rng)
+                q_mid = copy(world.zone_states[1].queue)
+                step_des_engine_until!(eng, world, configs, 10.0; rng=rng)
+                return q_mid, world.stats.total_departures
+            end
+            q_edd, dep_edd = run_edd_or_fifo(EDD)
+            q_fifo, dep_fifo = run_edd_or_fifo(FIFO)
+            @test dep_edd == 4 && dep_fifo == 4
+            # Under EDD: entity 1 exits at t=2.0, entity 3 (due=3.0) enters service, leaving [4, 2]
+            @test q_edd == UInt64[4, 2]
+            @test q_fifo == UInt64[3, 4]
+        end
+
+        # 4. OP_PAUSE_CONVEYOR / OP_RESUME_CONVEYOR bytecode hooks shift exit time cleanly
+        let rng = MersenneTwister(14)
+            world = SimWorld()
+            fel = FutureEventList()
+            cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(1.0))
+            configs = Dict(1 => cfg)
+            build_world!(world, cfg)
+            clock = SimClock(Inf)
+            schedule!(fel, EntityArrival(UInt64(1), 1, 0.0), 0.0)
+            eng = SerialDESEngine(fel)
+            step_des_engine_until!(eng, world, configs, 0.5; rng=rng)
+            @test world.stats.total_departures == 0
+
+            ctx = SimCore.HookContext(world, UInt64(0), 1, "z1", 0.5; fel=fel, configs=configs)
+            push!(ctx.commands, SimCore.HookCommand(SimCore.OP_PAUSE_CONVEYOR; target_id=1))
+            SimDES.apply_hook_commands!(world, fel, configs, rng, ctx)
+            @test world.zone_states[1].is_paused == true
+
+            # Advance past original t=1.0 completion while paused -> must NOT depart
+            step_des_engine_until!(eng, world, configs, 2.5; rng=rng)
+            @test world.stats.total_departures == 0
+
+            ctx2 = SimCore.HookContext(world, UInt64(0), 1, "z1", 2.5; fel=fel, configs=configs)
+            push!(ctx2.commands, SimCore.HookCommand(SimCore.OP_RESUME_CONVEYOR; target_id=1))
+            SimDES.apply_hook_commands!(world, fel, configs, rng, ctx2)
+            @test world.zone_states[1].is_paused == false
+
+            # Remaining 0.5s finishes at t=3.0
+            step_des_engine_until!(eng, world, configs, 3.1; rng=rng)
+            @test world.stats.total_departures == 1
+        end
+    end
+
 end  # Sprint 2C testset
+
+@testset "Wave 1 (M-07): Unhandled HookOpCode Dispatch Parity" begin
+    # 1. OP_HOLD_ENTITY & OP_RELEASE_ENTITY (held separately from zone.parked)
+    let rng = MersenneTwister(101)
+        world = SimWorld()
+        fel = FutureEventList()
+        cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(2.0))
+        configs = Dict(1 => cfg)
+        build_world!(world, cfg)
+        schedule!(fel, EntityArrival(UInt64(1), 1, 0.0), 0.0)
+        eng = SerialDESEngine(fel)
+        step_des_engine_until!(eng, world, configs, 0.5; rng=rng)
+        @test world.zone_states[1].busy_servers == 1
+
+        ctx_h = SimCore.HookContext(world, UInt64(1), 1, "z1", 0.5; fel=fel, configs=configs)
+        push!(ctx_h.commands, SimCore.HookCommand(SimCore.OP_HOLD_ENTITY; target_id=1, int_arg=1))
+        SimDES.apply_hook_commands!(world, fel, configs, rng, ctx_h)
+        @test get(world.held_entities, UInt64(1), 0) == 1
+        @test isempty(world.zone_states[1].parked)
+        @test world.zone_states[1].busy_servers == 0
+
+        # Advancing past t=2.0 must NOT release or complete held entity 1
+        step_des_engine_until!(eng, world, configs, 3.0; rng=rng)
+        @test world.stats.total_departures == 0
+
+        ctx_r = SimCore.HookContext(world, UInt64(1), 1, "z1", 3.0; fel=fel, configs=configs)
+        push!(ctx_r.commands, SimCore.HookCommand(SimCore.OP_RELEASE_ENTITY; target_id=1, int_arg=0))
+        SimDES.apply_hook_commands!(world, fel, configs, rng, ctx_r)
+        @test !haskey(world.held_entities, UInt64(1))
+        step_des_engine_until!(eng, world, configs, 3.5; rng=rng)
+        @test world.stats.total_departures == 1
+    end
+
+    # 2. OP_PREEMPT_SERVER works even with NoFailure() and resumes preempted work on completion
+    let rng = MersenneTwister(102)
+        world = SimWorld()
+        fel = FutureEventList()
+        cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(4.0)) # NoFailure()
+        configs = Dict(1 => cfg)
+        build_world!(world, cfg)
+        schedule!(fel, EntityArrival(UInt64(1), 1, 0.0), 0.0)
+        eng = SerialDESEngine(fel)
+        step_des_engine_until!(eng, world, configs, 1.0; rng=rng)
+        @test length(world.zone_states[1].in_service) == 1
+
+        ctx_p = SimCore.HookContext(world, UInt64(0), 1, "z1", 1.0; fel=fel, configs=configs)
+        push!(ctx_p.commands, SimCore.HookCommand(SimCore.OP_PREEMPT_SERVER; target_id=1))
+        SimDES.apply_hook_commands!(world, fel, configs, rng, ctx_p)
+        @test world.zone_states[1].busy_servers == 0
+        @test length(world.zone_states[1].preempted) == 1
+        @test world.zone_states[1].preempted[1][2] ≈ 3.0
+
+        # Arrival of high-priority entity 2 runs for 4.0s (until t=5.0), then preempted entity 1 resumes (+3.0s -> t=8.0)
+        schedule!(fel, EntityArrival(UInt64(2), 1, 1.0), 1.0)
+        step_des_engine_until!(eng, world, configs, 6.0; rng=rng)
+        @test world.stats.total_departures == 1
+        step_des_engine_until!(eng, world, configs, 8.5; rng=rng)
+        @test world.stats.total_departures == 2
+    end
+
+    # 3. OP_SET_DISTANCE, OP_SEIZE_CAPACITY, OP_RELEASE_CAPACITY (wakes queue), Crowd/VisualFX forwarding
+    let rng = MersenneTwister(103)
+        world = SimWorld()
+        fel = FutureEventList()
+        cfg = ZoneConfig(id=1, num_servers=1, service_dist=deterministic_service(2.0), conveyor_mode=:free_flow)
+        configs = Dict(1 => cfg)
+        build_world!(world, cfg)
+        world.zone_states[1].is_conveyor = true
+        world.zone_states[1].path_length = 10.0
+        world.zone_states[1].nominal_speed = 1.0
+        schedule!(fel, EntityArrival(UInt64(1), 1, 0.0), 0.0)
+        schedule!(fel, EntityArrival(UInt64(2), 1, 0.1), 0.1)
+        eng = SerialDESEngine(fel)
+        step_des_engine_until!(eng, world, configs, 0.5; rng=rng)
+        @test world.zone_states[1].queue_length == 1
+
+        # Warp entity 1 near end (9.0m of 10.0m at 1 m/s -> completes at t=1.5 instead of t=10.0)
+        ctx_d = SimCore.HookContext(world, UInt64(1), 1, "z1", 0.5; fel=fel, configs=configs)
+        SimCore.SimViz.set_distance!(ctx_d, SimCore.EntityHandle(Int32(1), UInt8(2)), 9.0)
+        SimDES.apply_hook_commands!(world, fel, configs, rng, ctx_d)
+        step_des_engine_until!(eng, world, configs, 1.6; rng=rng)
+        @test world.stats.total_departures == 1
+
+        # Seize & Release capacity wakes queued items
+        ctx_cap = SimCore.HookContext(world, UInt64(0), 1, "z1", 1.6; fel=fel, configs=configs)
+        push!(ctx_cap.commands, SimCore.HookCommand(SimCore.OP_SEIZE_CAPACITY; target_id=1, int_arg=1))
+        push!(ctx_cap.commands, SimCore.HookCommand(SimCore.OP_SET_PROCESS_MODE; target_id=1, sym_arg=:custom))
+        push!(ctx_cap.commands, SimCore.HookCommand(SimCore.OP_SET_AGENT_SPEED; target_id=77, float_arg=2.2))
+        push!(ctx_cap.commands, SimCore.HookCommand(SimCore.OP_SET_HUD_BANNER; str_arg="Alert", sym_arg=:warning))
+        push!(ctx_cap.commands, SimCore.HookCommand(SimCore.OP_RELEASE_CAPACITY; target_id=1, int_arg=1))
+        SimDES.apply_hook_commands!(world, fel, configs, rng, ctx_cap)
+        @test world.zone_states[1].process_mode === :custom
+        @test length(world.crowd_commands) == 1
+        @test length(world.visual_fx_commands) == 1
+    end
+end
 
 # ── Phase 1 PDES Foundation Tests (FlatBinaryMinHeap, EventKey, Per-Zone RNG) ──
 include("test_flat_fel_and_eventkey.jl")
@@ -1091,6 +1289,7 @@ include("test_pdes_engine.jl")
 # Optional InControl ERS bindings (skipped when libers-engine.so is absent or HERMES_SKIP_ERS=1)
 include("test_ers_bindings.jl")
 include("test_ers_engine.jl")
+include("test_ers_phase3b.jl")
 
 # ── Optional Extension Tests ──────────────────────────────────────────────────
 include("test_makie_ext.jl")

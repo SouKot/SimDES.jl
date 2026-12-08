@@ -959,7 +959,7 @@ function step_des_engine_until!(
     pipeline::Union{Nothing, StatsPipeline} = nothing,
     sync_bufs::Union{Nothing, HybridSyncBuffers} = nothing,
 )::Int64
-    if sync_bufs !== nothing && (!isempty(sync_bufs.des_to_abm) || !isempty(sync_bufs.abm_to_des))
+    if sync_bufs !== nothing && (!isempty(sync_bufs.pending_departures) || any(sync_bufs.d_zone_entry_flag))
         throw(ArgumentError("ErsDESEngine does not support hybrid sync buffers yet"))
     end
     if pipeline !== nothing && !engine.pipeline_warned
@@ -975,6 +975,21 @@ function step_des_engine_until!(
     world.time = t_target
     sync_ers_to_world!(engine, world)
     return engine.total_events - before
+end
+
+wants_detector_hazard_zones(::ErsDESEngine)::Bool = true
+
+function on_detector_trip!(
+    engine::ErsDESEngine,
+    world::SimWorld,
+    hazard_zids::Set{Int},
+    t::Float64,
+)
+    overrides = reroute_ers_avoid_zones!(engine, hazard_zids)
+    SimCore.set_zone_attribute!(world, 0, "_ers_detector_tripped", true)
+    SimCore.set_zone_attribute!(world, 0, "_ers_trip_time", Float64(t))
+    SimCore.set_zone_attribute!(world, 0, "_ers_rerouted_zones", overrides)
+    return overrides
 end
 
 """
