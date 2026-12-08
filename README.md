@@ -1,159 +1,94 @@
 # SimDES.jl
 
 [![CI](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml?query=branch%3Amain)
-[![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://SouKot.github.io/SimDES.jl/dev/)
+[![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://SouKot.github.io/SimDES.jl/dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-[![Version](https://img.shields.io/badge/version-0.2.0-green.svg)](https://github.com/SouKot/SimDES.jl/releases)
 
-**A discrete-event simulation engine in Julia for queueing networks, material handling, and manufacturing systems, rigorously verified against closed-form analytical queueing theory.**
+**A discrete-event simulation engine in Julia for queueing networks, material handling, and parallel DES execution, verified against closed-form analytical queueing theory.**
 
 <p align="center">
   <img src="docs/src/assets/conveyor_simulation.gif" alt="SimDES Interactive Conveyor Simulation" width="850">
   <br>
-  <em>Live material handling simulation using <code>SimDES.jl</code> and <code>GLMakie</code> (Example 6): Demonstrates physical conveyor transport, optical safety interlock gating (amber LED), Zero-Pressure Accumulation (ZPA) queuing without item volume destruction, and smooth flow resumption.</em>
+  <em>Live material handling simulation using <code>SimDES.jl</code> and <code>GLMakie</code> (Example 6): physical conveyor transport, optical safety interlock gating, Zero-Pressure Accumulation (ZPA) queuing, and smooth flow resumption.</em>
 </p>
 
 ---
 
-## Installation & Dependencies
+## Installation
 
-`SimDES.jl` is part of the Hermes open-core ecosystem and **depends directly on [`SimCore.jl`](https://github.com/SouKot/SimCore.jl)** for foundational simulation primitives (`SimWorld`, `FutureEventList`, event stepping, entity kinematics, and state management).
-
-To install both packages in your Julia environment:
+`SimDES.jl` depends on [`SimCore.jl`](https://github.com/SouKot/SimCore.jl) for foundational clocks, event keys, and online statistics:
 
 ```julia
 using Pkg
-Pkg.add(["SimCore", "SimDES"])
+Pkg.add("SimDES")
 ```
 
-Or from the Julia package manager REPL (press `]`):
+Or from the Pkg REPL (press `]`):
+
 ```julia-pkg
-pkg> add SimCore SimDES
+pkg> add SimDES
 ```
 
-> **Visualization Backends**: `SimDES.jl` core has zero graphics overhead. For interactive desktop GUIs or publication figures, load a Makie backend (e.g., `GLMakie` or `CairoMakie`), which automatically triggers the `SimDESMakieExt` extension:
-> ```julia
-> Pkg.add("GLMakie") # or Pkg.add("CairoMakie")
-> ```
-
----
-
-## 1. Problem Statement & Architecture
-
-`SimDES.jl` provides an extensible, high-performance discrete-event simulation (DES) framework built on the zero-allocation simulation primitives of `SimCore.jl`. It is engineered for industrial engineering, manufacturing logistics, and queueing network analysis.
-
-Key architectural characteristics:
-* **Binary Heap Event Scheduler**: $O(\log N)$ event insertion and extraction with $O(1)$ lazy event cancellation.
-* **Closed-Form Analytical Grounding**: Every dispatch mechanism and queue discipline is tested against canonical queueing theory equations.
-* **Lossless Material Handling**: Physical accumulation kinematics (Zero-Pressure Accumulation conveyors, blocking, slug formation, and merge priority).
-* **Zero Heavy Dependencies**: Pure Julia core with zero graphics overhead. Visualizations are provided via an optional package extension (`SimDESMakieExt`).
-
----
-
-## 2. Queueing Theory Formulations & Validation Suite
-
-The core simulation engine in `SimDES.jl` is systematically benchmarked against classical queueing theory models. The table below outlines the analytical equations and empirical test tolerances verified in [`test/runtests.jl`](test/runtests.jl):
-
-| Model / Phenomenon | Analytical Formulation | Empirical Test Metric | Benchmark Tolerance |
-| :--- | :--- | :--- | :--- |
-| **M/M/1 System** | $L = \frac{\rho}{1 - \rho}$, $\quad W = \frac{1}{\mu(1 - \rho)}$, $\quad W_q = \frac{\rho}{\mu(1 - \rho)}$ | Mean items in system $L$, mean wait $W_q$ | $\pm 15\%$ ($\rho = 0.50$)<br>$\pm 25\%$ ($\rho = 0.90$) |
-| **M/M/c Multi-Server** | $C(c, a) = \frac{\frac{a^c}{c!(1 - \rho)}}{\sum_{k=0}^{c-1} \frac{a^k}{k!} + \frac{a^c}{c!(1 - \rho)}}$, $\quad W_q = \frac{C(c, a)}{c\mu - \lambda}$ | Multi-server queue delay vs. load | Monotone reduction vs. $M/M/1$ |
-| **M/M/1/K Finite Buffer** | $P_b = \frac{(1 - \rho)\rho^K}{1 - \rho^{K+1}}$ | Buffer loss / blocking probability $P_b$ | $\pm 3\%$ ($K=5, \rho=1.0$) |
-| **M/D/1 Deterministic** | $W_q = \frac{\lambda d^2}{2(1 - \lambda d)}$ (Pollaczek-Khinchine) | Deterministic service wait time $W_q$ | $\pm 15\%$ ($\rho = 0.80$) |
-| **M/G/1 Erlang-2** | $W_q = \frac{\lambda E[S^2]}{2(1 - \rho)}, \quad E[S^2] = \frac{k+1}{k\mu^2}$ | General service queue wait time $W_q$ | $\pm 15\%$ |
-| **Little's Law Invariant** | $L = \lambda_{\text{eff}} \cdot W$ | Invariant hold across all topologies | $\le 10\%$ discrepancy |
-| **NHPP Arrival Process** | Lewis-Shedler thinning algorithm | Integrated rate $\int_0^T \lambda(t) dt$ | $\pm 15\%$ of expected arrivals |
-| **Fork-Join Sync** | $E[T_{\text{join}}] \ge \max_{i} E[S_i]$ (Baccelli-Makowski bound) | Concurrency barrier delay | Strict mathematical lower bound |
-| **Jackson 4-Node Network**| $\pi(n_1, \dots, n_k) = \prod_{i=1}^k \pi_i(n_i)$ | Stationary marginal utilizations $\rho_i$ | $\pm 20\%$ |
-
----
-
-## 3. Physical Conveyor Kinematics
-
-In industrial material handling, items cannot overlap, and conveyors possess physical length and accumulation behavior. `SimDES.jl` models:
-* **Zero-Pressure Accumulation (ZPA)**: When a downstream station is blocked, items halt at fixed minimum separation distances without volume destruction.
-* **Head-of-Line Backpressure**: Blocked upstream stations retain completed items until downstream capacity opens, preventing item drops.
-* **Dynamic Re-routing**: Lossless routing across diverts, merges, and secondary zones.
-
----
-
-## 4. Makie Visualization Recipes (Optional Extension)
-
-`SimDES.jl` does not force heavy graphics dependencies. When `Makie` (or `GLMakie` / `CairoMakie`) is loaded in your environment, `SimDESMakieExt` automatically activates:
+For interactive GUIs or publication plotting via the optional `SimDESMakieExt` extension, install a Makie backend (`GLMakie` or `CairoMakie`):
 
 ```julia
-using SimDES
-using CairoMakie  # Automatically loads SimDESMakieExt
-
-# 1. Plot static network topology with station and conveyor nodes
-fig = simplot(network)
-save("network_schematic.png", fig)
-
-# 2. Plot queue length trajectory over time
-fig_q = plot_queue_history(zone_history)
-
-# 3. Plot Gantt schedule of server utilization
-fig_gantt = plot_gantt(server_records)
+Pkg.add("GLMakie") # or Pkg.add("CairoMakie")
 ```
 
 ---
 
-## 5. Quickstart
+## Quickstart
 
-Here is a minimal, complete example setting up an $M/M/1$ queue:
+Run an $M/M/1$ queue and inspect steady-state queueing metrics:
 
 ```julia
 using SimDES, SimCore
 
-# 1. Run an analytical M/M/1 queue (λ = 2.0 arrivals/s, μ = 4.0 services/s, ρ = 0.50)
+# M/M/1 queue: λ = 2.0 arrivals/s, μ = 4.0 services/s (theoretical ρ = 0.50, W = 0.50)
 stats = run_mm1!(2.0, 4.0; n_arrivals = 20_000, seed = 42)
 
-# 2. Extract verified statistics
 summary = sim_summary(stats)
-println("Server Utilization: ", round(summary.utilization; digits=3)) # Expected ≈ 0.50
-println("Mean System Wait W: ", round(summary.W; digits=3))           # Expected ≈ 0.50
+println("Server Utilization: ", round(summary.utilization; digits=3))
+println("Mean System Wait W: ", round(summary.W; digits=3))
 ```
 
 ---
 
-## 6. Running Examples & Interactive Runtime Inspection
+## Core Capabilities
 
-`SimDES.jl` provides 6 runnable example scripts in the [`examples/`](examples/) directory covering analytical benchmarks, accumulation kinematics, and live visualization:
+1. **Analytically Verified Queueing Models**:
+   All core dispatch paths are benchmarked against closed-form equations in [`test/runtests.jl`](test/runtests.jl):
 
-| Script | Mathematical / Physical Focus |
-| :--- | :--- |
-| [`01_mm1_analytical_audit.jl`](examples/01_mm1_analytical_audit.jl) | $M/M/1$ queue benchmarked against closed-form theory ($L, W, W_q, \rho$). |
-| [`02_jackson_open_network.jl`](examples/02_jackson_open_network.jl) | 3-station open Jackson network with feedback routing matrix ($< 1\%$ relative error). |
-| [`03_conveyor_accumulation.jl`](examples/03_conveyor_accumulation.jl) | Zero-Pressure Accumulation (ZPA) physical conveyor with zero collisions under bottleneck. |
-| [`04_nhpp_call_center.jl`](examples/04_nhpp_call_center.jl) | Time-varying arrival demand via Lewis–Shedler rejection thinning. |
-| [`05_makie_visualization.jl`](examples/05_makie_visualization.jl) | 2D flow schematic (`simplot`), queue step-chart, server Gantt timeline, and trajectory animation. |
-| [`06_interactive_conveyor_makie.jl`](examples/06_interactive_conveyor_makie.jl) | Interactive GLMakie GUI with animated conveyor, obstruction gate, toggle between ZPA and rigid modes, and live HUD. |
+   | System | Analytical Benchmark |
+   | :--- | :--- |
+   | $M/M/1$, $M/M/c$ | Exact steady-state $L$, $W$, $W_q$, and Erlang-C delay |
+   | $M/M/1/K$ | Finite-buffer blocking / loss probability $P_b$ |
+   | $M/D/1$, $M/G/1$ | Pollaczek–Khinchine mean waiting time |
+   | Little's Law | Time-average $L = \lambda_{\text{eff}} \cdot W$ across topologies |
+   | NHPP Arrivals | Lewis–Shedler non-homogeneous Poisson thinning |
+   | Fork–Join & Jackson | Baccelli–Makowski bounds & product-form open networks |
 
-### Running from the Command Line
-```bash
-# Run interactive conveyor GUI with GLMakie
-julia --project=. examples/06_interactive_conveyor_makie.jl
+2. **Physical Conveyor Kinematics**:
+   - Free-flow, Zero-Pressure Accumulation (ZPA), and indexing conveyors with strict non-overlapping headway and upstream backpressure.
+3. **Deterministic Total-Order FEL & Parallel PDES**:
+   - `FlatBinaryMinHeap`: Contiguous array-backed binary min-heap ordered by picosecond `EventKey`, supporting zero-boxing `schedule_packed!`.
+   - `SerialDESEngine` & `ConservativePDESEngine`: Swappable `AbstractDESEngine` layer with cache-isolated `SubModelPartition` shards, `SubModelDependencyGraph` promise horizons, lock-free `LockFreeMPSCQueue` handoffs, `DynamicPolicyRoute`, multi-port `intake_mode`, and optional `SimDES.ERS` backend support (`ErsDESEngine`).
+4. **Optional Makie Extension (`SimDESMakieExt`)**:
+   Loads automatically with `CairoMakie` or `GLMakie` with zero graphics overhead in headless usage:
 
-# Generate animated demonstration GIF
-julia --project=. examples/06_interactive_conveyor_makie.jl --gif
-```
+   ```julia
+   using SimDES, CairoMakie
 
-### Running from the Julia REPL
-```julia
-using Pkg
-Pkg.activate(".")
+   fig_q = plot_queue_history([0.0, 1.0, 2.0, 3.0], [0, 2, 1, 0]; title = "Queue Q(t)")
+   save("queue_occupancy_chart.png", fig_q)
+   ```
 
-# Execute any example script directly in your active session
-include("examples/01_mm1_analytical_audit.jl")
-include("examples/05_makie_visualization.jl")
-```
+---
 
-### Interactive Runtime Execution & Live Observation
+## Interactive Stepping & Examples
 
-In discrete-event simulation, observing runtime dynamics (queues growing, servers switching states, products accumulating) is essential. `SimDES.jl` supports interactive execution in three complementary ways:
+### Event-by-Event Stepping (`step_sim!`)
 
-#### A. Event-by-Event Stepping (`step_sim!`)
-Advance the simulation by exactly one event to inspect internal state transitions:
 ```julia
 using SimDES, SimCore, Random
 
@@ -164,105 +99,57 @@ configs = Dict(1 => cfg)
 build_world!(world, cfg)
 rng     = MersenneTwister(42)
 
-# Schedule initial arrival
 schedule!(fel, EntityArrival(UInt64(1), 1, 1.0), 1.0)
-
-# Step one event at a time:
 step_info = step_sim!(world, fel, configs, rng)
 println("Processed $(typeof(step_info.event)) at simulated time t = $(step_info.t)")
 ```
 
-#### B. Wall-Clock Throttling & Playback (`SimClock`)
-Control playback speed relative to real time (e.g. 1.0 = real-time, 5.0 = 5× accelerated):
+### Playback Speed Control (`SimClock`)
+
 ```julia
 using SimCore
 
 clock = SimClock(1.0)     # 1 simulated second = 1 wall-clock second
-set_speed!(clock, 5.0)    # Accelerate to 5x speed
-set_speed!(clock, Inf)    # Unthrottled maximum CPU throughput
-pause!(clock)             # Freeze simulation advancement
+set_speed!(clock, 5.0)    # Accelerate to 5x real-time
+set_speed!(clock, Inf)    # Unthrottled CPU execution
+pause!(clock)             # Pause simulation clock
 ```
 
-#### C. Live Streaming Visualization with GLMakie & Observables
-Connect the simulation loop to interactive Makie `Observable`s to watch queues and item flow evolve live on screen:
-```julia
-using GLMakie
-using SimDES
+### Example Scripts
 
-# Setup live-updating step chart
-t_obs = Observable(Float64[0.0])
-q_obs = Observable(Int[0])
+Six standalone scripts in [`examples/`](examples/) demonstrate analytical audits, conveyors, and GLMakie UIs:
 
-fig = Figure(size=(850, 400))
-ax  = Axis(fig[1, 1], title="Live Queue Dynamics Q(t)", xlabel="Time (s)", ylabel="Queue Length")
-stairs!(ax, t_obs, q_obs, step=:pre, color=:royalblue, linewidth=2)
-display(fig)
-
-# In your simulation stepping loop:
-# As events fire, update the Observable:
-# push!(t_obs[], world.time)
-# push!(q_obs[], world.zone_states[1].queue_length)
-# notify(t_obs); notify(q_obs)
-# sleep(0.02)  # smooth visual playback
-```
-
----
-
-## 7. Environment & Verification Platform
-
-The current codebase is tested and verified on:
-* **Operating System**: **Ubuntu 26.04.1 LTS** (`x86_64`, Linux kernel 6.x)
-* **Julia Versions**: Julia 1.10 LTS and Julia 1.13 (456+ test assertions passing clean)
-* **Automated CI/CD Status**: Automated GitHub Actions workflows (`CI.yml`, `Documentation.yml`, `TagBot.yml`) run on pushes and pull requests to `main`.
-
----
-
-## 8. Building Documentation Locally
-
-HTML documentation can be built locally using [Documenter.jl](https://documenter.juliadocs.org/):
+| Script | Scope |
+| :--- | :--- |
+| [`01_mm1_analytical_audit.jl`](examples/01_mm1_analytical_audit.jl) | $M/M/1$ benchmark vs. closed-form theory. |
+| [`02_jackson_open_network.jl`](examples/02_jackson_open_network.jl) | 3-station open Jackson network with feedback routing. |
+| [`03_conveyor_accumulation.jl`](examples/03_conveyor_accumulation.jl) | Zero-Pressure Accumulation conveyor under bottleneck. |
+| [`04_nhpp_call_center.jl`](examples/04_nhpp_call_center.jl) | Time-varying arrivals via Lewis–Shedler thinning. |
+| [`05_makie_visualization.jl`](examples/05_makie_visualization.jl) | Network schematic, queue chart, Gantt timeline, and animation. |
+| [`06_interactive_conveyor_makie.jl`](examples/06_interactive_conveyor_makie.jl) | Interactive GLMakie GUI (or `--gif` headless export). |
 
 ```bash
-# From packages/SimDES directory:
-julia --project=docs -e '
-    using Pkg
-    Pkg.develop([PackageSpec(path="../SimCore"), PackageSpec(path=pwd())])
-    Pkg.instantiate()
-    include("docs/make.jl")
-'
-```
-
-Alternatively, from the Julia REPL:
-```julia
-using Pkg
-Pkg.activate("docs")
-Pkg.develop([PackageSpec(path="../SimCore"), PackageSpec(path=".")])
-Pkg.instantiate()
-include("docs/make.jl")
-```
-
-The compiled static documentation website will be generated in `docs/build/`. You can open it locally in any web browser:
-```bash
-xdg-open docs/build/index.html
+julia --project=. examples/01_mm1_analytical_audit.jl
+julia --project=. examples/06_interactive_conveyor_makie.jl --gif
 ```
 
 ---
 
-## 9. Early-Stage Development Advisory (v0.2.0) & Scope
+## Documentation & Compatibility
 
-`SimDES.jl` is currently at **`v0.2.0`**.
-* **Maturity**: Core queueing primitives, event dispatching, deterministic PDES partitioning, and conveyor kinematics are mathematically validated against closed-form formulas in the test suite.
-* **Evolution**: High-level network configuration structs and builder APIs may change as community feedback is gathered.
-* **Parallel Execution**: Multi-threaded conservative PDES is supported via `ConservativePDESEngine`, alongside parallel independent replications via `replicate_parallel` in `SimCore`.
-
----
-
-## 10. AI Pair-Programming & Human Oversight Disclosure
-
-`SimDES.jl` was authored through human-directed pair programming using Google DeepMind's Antigravity assistant. Every dispatch rule, queueing mechanic, and state machine has been verified by the human maintainers against canonical theoretical formulas from queueing and material flow literature.
+- **Online Documentation**: [SimDES.jl Dev Docs](https://SouKot.github.io/SimDES.jl/dev/)
+- **Local Documentation Build**:
+  ```bash
+  julia --project=docs -e 'using Pkg; Pkg.develop([PackageSpec(path="../SimCore"), PackageSpec(path=pwd())]); Pkg.instantiate(); include("docs/make.jl")'
+  ```
+- **Julia Compatibility**: Requires **Julia ≥ 1.10**; continuously tested across Linux, Windows, and macOS via GitHub Actions.
 
 ---
 
-## 11. License
+## Development Status, AI Disclosure & License
 
-`SimDES.jl` is licensed under the [GNU Affero General Public License v3.0 (AGPLv3)](LICENSE).
+`SimDES.jl` is currently in pre-`v1.0` development (`v0.2.0`). Core queueing primitives, event dispatch, and PDES parity are verified against closed-form formulas in [`test/runtests.jl`](test/runtests.jl); high-level builder APIs may still evolve before `v1.0`.
 
+Portions of this codebase were developed with AI pair-programming assistance under human engineering review and analytical test verification.
+
+Licensed under the [GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE).
