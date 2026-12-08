@@ -1,7 +1,7 @@
 """
     SimDES.ERS — Julia bindings for the InControl ERS (Enterprise Resource Simulator) engine.
 
-Phase 1A of the ERS + Godot + SimFluid proof-of-concept. This module wraps the C ABI of
+Phase 1A of the ERS integration. This module wraps the C ABI of
 `libers-engine.so` (`ErsApiFunctions.h`, ERS 0.8.1) with `ccall`, plus a thin Julia layer for
 
 - library loading, initialization, version and license information,

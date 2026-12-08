@@ -1,7 +1,7 @@
 """
     ers_engine.jl — `ErsDESEngine`: run SimDES zone networks on the InControl ERS engine.
 
-Phase 1B of the ERS + Godot + SimFluid proof-of-concept. `ErsDESEngine <: AbstractDESEngine`
+Phase 1B of the ERS integration. `ErsDESEngine <: AbstractDESEngine`
 takes the same inputs as `ConservativePDESEngine` (a `SimWorld`, the `ZoneConfig`s and a
 partition of zones into submodels) and builds an ERS model:
 
@@ -15,11 +15,11 @@ partition of zones into submodels) and builds an ERS model:
 
 `step_des_engine_until!` advances the ERS container to `t_target` and copies queue
 lengths, servers, jobs in the system and `SimStats` back into the `SimWorld`, so the
-GodotBridge snapshot/delta builders and the hybrid runtime work unchanged.
+downstream snapshot builders and coupled runtimes work unchanged.
 
 # Supported subset (checked at construction; anything else throws `ArgumentError`)
 - arrivals: `NoArrival`, `PoissonArrival`, `NHPPArrival`, or any arrival process with a
-  `sampler(rng)` field returning inter-arrival times (GodotBridge `CustomArrivalProcess`),
+  `sampler(rng)` field returning inter-arrival times (e.g. a custom arrival process),
 - service: any `ServiceDist`, sampled from a per-zone `Xoshiro` stream,
 - `FIFO` queues, `num_servers >= 1`, routing `ExitSystem`, `FixedRoute`, `ProbRoute`,
 - finite `capacity` (loss) only on zones that receive no routed flow,
@@ -184,7 +184,7 @@ end
                  max_workers = nothing) -> ErsDESEngine
 
 Build an ERS model for the zone network. `submodel_zones` partitions the zones into ERS
-simulators (e.g. `PDESPartitionPlan.submodel_zones` from the GodotBridge compiler).
+simulators (e.g. `PDESPartitionPlan.submodel_zones`).
 Initializes ERS on first use (`max_workers` = hardware planner's DES thread budget).
 
 `initial_fel` may hold the pre-scheduled external `EntityArrival`s of zones with an
@@ -774,7 +774,7 @@ end
     set_ers_routing_override!(eng::ErsDESEngine, zone_id::Int, policy::Union{Nothing, RoutingPolicy})
 
 Dynamically override the routing policy of `zone_id` inside an active `ErsDESEngine`
-(e.g., when a `SimFluid` virtual smoke/heat detector trips). Pass `nothing` to restore
+(e.g., when a virtual smoke/heat detector trips). Pass `nothing` to restore
 the static compiled routing policy.
 """
 function set_ers_routing_override!(eng::ErsDESEngine, zone_id::Int, policy::Union{Nothing, RoutingPolicy})

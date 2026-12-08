@@ -13,7 +13,7 @@ abstract type AbstractDESEngine end
 """
     wants_detector_hazard_zones(engine::AbstractDESEngine) -> Bool
 
-Return `true` when `engine` expects GodotBridge / runtime coupling to supply nearby
+Return `true` when `engine` expects an external coupled coordinator to supply nearby
 spatial hazard zone IDs on virtual detector trip (`on_detector_trip!`).
 """
 wants_detector_hazard_zones(::AbstractDESEngine)::Bool = false
