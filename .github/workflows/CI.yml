@@ -1,7 +1,12 @@
 name: CI
 
-# Automated CI paused for now — manual trigger only
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -36,5 +41,10 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v2
+      - name: Add unregistered SimCore dependency from GitHub
+        run: |
+          julia --project=. -e '
+            using Pkg
+            Pkg.add(PackageSpec(url="https://github.com/SouKot/SimCore.jl.git"))'
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1

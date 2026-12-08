@@ -1298,3 +1298,6 @@ include("test_ers_phase3b.jl")
 
 # ── Optional Extension Tests ──────────────────────────────────────────────────
 include("test_makie_ext.jl")
+
+# ── README Snippets Verification ──────────────────────────────────────────────
+include("test_readme_snippets.jl")

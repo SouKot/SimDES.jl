@@ -1,7 +1,7 @@
 # SimDES.jl
 
 [![CI](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml?query=branch%3Amain)
-[![Documentation](https://img.shields.io/badge/docs-stable-blue.svg)](https://SouKot.github.io/SimDES.jl/stable/)
+[![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://SouKot.github.io/SimDES.jl/dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Version](https://img.shields.io/badge/version-0.2.0-green.svg)](https://github.com/SouKot/SimDES.jl/releases)
 
@@ -103,31 +103,15 @@ fig_gantt = plot_gantt(server_records)
 Here is a minimal, complete example setting up an $M/M/1$ queue:
 
 ```julia
-using SimDES
-using Distributions
+using SimDES, SimCore
 
-# 1. Define simulation world with an arrival source and a single server zone
-world = SimWorld()
-source_id = register_zone!(world, ZoneConfig(
-    name = "ArrivalSource",
-    arrival_dist = Exponential(1.0 / 2.0)  # λ = 2.0 arrivals/second
-))
+# 1. Run an analytical M/M/1 queue (λ = 2.0 arrivals/s, μ = 4.0 services/s, ρ = 0.50)
+stats = run_mm1!(2.0, 4.0; n_arrivals = 20_000, seed = 42)
 
-server_id = register_zone!(world, ZoneConfig(
-    name = "ServiceStation",
-    capacity = 1,                          # Single server
-    service_dist = Exponential(1.0 / 4.0), # μ = 4.0 services/second (ρ = 0.50)
-))
-
-connect_zones!(world, source_id, server_id)
-
-# 2. Run simulation until t_end = 1000.0
-run_sim!(world; t_end = 1000.0)
-
-# 3. Extract verified statistics
-stats = get_zone_stats(world, server_id)
-println("Server Utilization: ", stats.utilization)  # Expected ≈ 0.50
-println("Mean System Wait W:  ", stats.mean_sojourn) # Expected ≈ 0.50
+# 2. Extract verified statistics
+summary = sim_summary(stats)
+println("Server Utilization: ", round(summary.utilization; digits=3)) # Expected ≈ 0.50
+println("Mean System Wait W: ", round(summary.W; digits=3))           # Expected ≈ 0.50
 ```
 
 ---
@@ -191,6 +175,8 @@ println("Processed $(typeof(step_info.event)) at simulated time t = $(step_info.
 #### B. Wall-Clock Throttling & Playback (`SimClock`)
 Control playback speed relative to real time (e.g. 1.0 = real-time, 5.0 = 5× accelerated):
 ```julia
+using SimCore
+
 clock = SimClock(1.0)     # 1 simulated second = 1 wall-clock second
 set_speed!(clock, 5.0)    # Accelerate to 5x speed
 set_speed!(clock, Inf)    # Unthrottled maximum CPU throughput
@@ -226,8 +212,8 @@ display(fig)
 
 The current codebase is tested and verified on:
 * **Operating System**: **Ubuntu 26.04.1 LTS** (`x86_64`, Linux kernel 6.x)
-* **Julia Versions**: Julia 1.10.12 LTS and Julia 1.13.0 (all 289 queueing benchmarks passing clean, 100%)
-* **Automated CI/CD Status**: Automated GitHub Actions workflows are currently **paused** (manual trigger via `workflow_dispatch` only).
+* **Julia Versions**: Julia 1.10 LTS and Julia 1.13 (456+ test assertions passing clean)
+* **Automated CI/CD Status**: Automated GitHub Actions workflows (`CI.yml`, `Documentation.yml`, `TagBot.yml`) run on pushes and pull requests to `main`.
 
 ---
 
@@ -261,12 +247,12 @@ xdg-open docs/build/index.html
 
 ---
 
-## 9. Early-Stage Development Advisory (v0.1.0) & Scope
+## 9. Early-Stage Development Advisory (v0.2.0) & Scope
 
-`SimDES.jl` is released at **`v0.1.0`**.
-* **Maturity**: Core queueing primitives, event dispatching, and conveyor kinematics are mathematically validated against closed-form formulas in the test suite.
+`SimDES.jl` is currently at **`v0.2.0`**.
+* **Maturity**: Core queueing primitives, event dispatching, deterministic PDES partitioning, and conveyor kinematics are mathematically validated against closed-form formulas in the test suite.
 * **Evolution**: High-level network configuration structs and builder APIs may change as community feedback is gathered.
-* **Limitations**: The discrete-event queue runs single-threaded on the CPU; parallel execution is currently supported across independent replications (`replicate_parallel` in `SimCore`).
+* **Parallel Execution**: Multi-threaded conservative PDES is supported via `ConservativePDESEngine`, alongside parallel independent replications via `replicate_parallel` in `SimCore`.
 
 ---
 

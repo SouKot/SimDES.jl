@@ -109,7 +109,7 @@ include("examples/06_interactive_conveyor_makie.jl")
 
 * **Operating System**: **Ubuntu 26.04.1 LTS** (`x86_64`)
 * **Julia Compatibility**: Julia 1.10+ LTS and Julia 1.13.0 (456/456 test assertions passing clean)
-* **CI/CD Status**: Automated GitHub Actions workflows are currently **paused** (manual trigger via `workflow_dispatch` only).
+* **CI/CD Status**: Automated GitHub Actions workflows (`CI.yml`, `Documentation.yml`, `TagBot.yml`) run on pushes and pull requests to `main`.
 * **Building Documentation Locally**:
   ```bash
   julia --project=docs -e 'using Pkg; Pkg.develop([PackageSpec(path="../SimCore"), PackageSpec(path=pwd())]); Pkg.instantiate(); include("docs/make.jl")'
