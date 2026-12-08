@@ -15,6 +15,7 @@ makedocs(
         "Home" => "index.md",
         "Queueing Theory Reference" => "queueing_theory.md",
         "Conveyor Kinematics" => "conveyors.md",
+        "Parallel DES & Engines" => "pdes_and_engines.md",
         "Makie Visualization Recipes" => "makie_recipes.md",
         "API Reference" => "api.md",
     ],

@@ -34,7 +34,13 @@ Every component in `SimDES.jl` is grounded in closed-form numerical mathematics 
 2. **Physical Conveyor Kinematics:**
    - Free-flow, zero-pressure accumulation (ZPA), and indexing conveyors.
    - Physical non-overlapping headway constraints with strict zero-collision guarantees.
-3. **Makie Package Extension (`SimDESMakieExt`):**
+3. **Swappable DES Execution Engines & Conservative PDES (`v0.2.0`):**
+   - Contiguous `FlatBinaryMinHeap` FEL ordered by picosecond-quantized `EventKey` (supporting zero-allocation `PackedEvent` scheduling via `schedule_packed!`).
+   - `SerialDESEngine` with deterministic bit-for-bit replay parity.
+   - Multi-threaded `ConservativePDESEngine` with `SubModelPartition` shards, promise horizons (`SubModelDependencyGraph`), lock-free `LockFreeMPSCQueue` cross-partition handoffs, and EWMA event-density gating.
+   - Optional external `SimDES.ERS` backend (`ErsDESEngine`) when the native InControl ERS library is initialized.
+   - Dynamic state-dependent routing (`DynamicPolicyRoute`), `HookContext` command application (`apply_hook_commands!`), and configurable multi-port intake arbitration (`:slot_order`, `:round_robin`, `:longest_queue`, `:highest_fill`).
+4. **Makie Package Extension (`SimDESMakieExt`):**
    - 2D process network schematics with flow vectors (`simplot`).
    - Discrete step-charts of queue occupancy over simulated time (`plot_queue_history`).
    - Server state schedules and Gantt timelines (`plot_gantt`).
@@ -58,9 +64,9 @@ Pkg.add("GLMakie") # or Pkg.add("CairoMakie")
 
 ---
 
-## Early Stage Advisory (`v0.1.0`)
+## Early Stage Advisory (`v0.2.0`)
 
-> **Notice:** `SimDES.jl` is released at version `v0.1.0`. While all queueing invariants and analytical models pass 100% automated verification, the public API may experience refinements prior to `v1.0.0`. Users in numerical mathematics and operations research are encouraged to audit their models and file feedback on [GitHub Issues](https://github.com/SouKot/SimDES.jl/issues).
+> **Notice:** `SimDES.jl` is currently at version `v0.2.0`. While all queueing invariants, analytical benchmarks, and deterministic PDES tests pass automated verification, the public API may experience refinements prior to `v1.0.0`. Users in numerical mathematics and operations research are encouraged to audit their models and file feedback on [GitHub Issues](https://github.com/SouKot/SimDES.jl/issues).
 
 ---
 
@@ -102,7 +108,7 @@ include("examples/06_interactive_conveyor_makie.jl")
 ## Environment & Local Documentation Build
 
 * **Operating System**: **Ubuntu 26.04.1 LTS** (`x86_64`)
-* **Julia Compatibility**: Julia 1.10.12 LTS and Julia 1.13.0 (all 289 queueing benchmarks passing clean, 100%)
+* **Julia Compatibility**: Julia 1.10+ LTS and Julia 1.13.0 (456/456 test assertions passing clean)
 * **CI/CD Status**: Automated GitHub Actions workflows are currently **paused** (manual trigger via `workflow_dispatch` only).
 * **Building Documentation Locally**:
   ```bash
@@ -117,6 +123,7 @@ include("examples/06_interactive_conveyor_makie.jl")
 Pages = [
     "queueing_theory.md",
     "conveyors.md",
+    "pdes_and_engines.md",
     "makie_recipes.md",
     "api.md",
 ]
