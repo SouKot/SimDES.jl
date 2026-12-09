@@ -20,6 +20,9 @@ Depends on: SimCore
 module SimDES
 
 using SimCore
+using SimCore: EventKindTag, EV_NULL, EV_ENTITY_ARRIVAL, EV_PROCESS_COMPLETE, EV_TRANSFER_OUT,
+               EV_RESOURCE_FAILURE, EV_SCHEDULED_CHANGE, EV_LOADING_START, EV_LOADING_COMPLETE,
+               EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT
 import SimCore: cancel!   # explicit import so fel.jl extends SimCore.cancel!
                           # (not a new SimDES-local binding, which would cause ambiguity)
 import DataStructures: enqueue!, dequeue!, dequeue_pair!, isempty
