@@ -457,6 +457,7 @@ function safe_dequeue!(fel::FutureEventList)
         n = pop_node!(fel.queue)
         if !Base.isempty(fel.cancelled) && (n.event.id in fel.cancelled)
             delete!(fel.cancelled, n.event.id)
+            SimCore.release_packed_event!(n.event.packed)
             continue
         end
         return n.event, n.t
@@ -474,6 +475,7 @@ function safe_dequeue_node!(fel::FutureEventList)::Union{HeapNode, Nothing}
         n = pop_node!(fel.queue)
         if !Base.isempty(fel.cancelled) && (n.event.id in fel.cancelled)
             delete!(fel.cancelled, n.event.id)
+            SimCore.release_packed_event!(n.event.packed)
             continue
         end
         return n
@@ -492,6 +494,7 @@ function peek_time(fel::FutureEventList)::Float64
         if !Base.isempty(fel.cancelled) && (n.event.id in fel.cancelled)
             delete!(fel.cancelled, n.event.id)
             pop_node!(fel.queue)
+            SimCore.release_packed_event!(n.event.packed)
             continue
         end
         return n.t
@@ -510,6 +513,7 @@ function peek_key(fel::FutureEventList)::Union{EventKey, Nothing}
         if !Base.isempty(fel.cancelled) && (n.event.id in fel.cancelled)
             delete!(fel.cancelled, n.event.id)
             pop_node!(fel.queue)
+            SimCore.release_packed_event!(n.event.packed)
             continue
         end
         return n.key
@@ -520,6 +524,12 @@ end
 Base.isempty(fel::FutureEventList) = Base.isempty(fel.queue)
 Base.length(fel::FutureEventList)  = Base.length(fel.queue)
 function Base.empty!(fel::FutureEventList)
+    for n in fel.queue.nodes
+        SimCore.release_packed_event!(n.event.packed)
+    end
+    for n in fel.staged_outbox
+        SimCore.release_packed_event!(n.event.packed)
+    end
     Base.empty!(fel.queue)
     Base.empty!(fel.cancelled)
     Base.empty!(fel.zone_seqs)

@@ -589,6 +589,7 @@ end
             pipeline = pipeline,
             sync_bufs = sync_bufs,
         )
+        SimCore.release_packed_event!(pe)
         sm.fel.active_origin_zone = Int32(0)
         _flush_staged_outbox!(engine, sm)
         sm.events_in_window += 1
@@ -633,6 +634,7 @@ function step_des_engine_until!(
             fel.active_origin_zone = default_event_zone(pe)
         end
         dispatch_packed!(world, fel, configs, rng, pe, node.t; pipeline = pipeline, sync_bufs = sync_bufs)
+        SimCore.release_packed_event!(pe)
         if fel.deterministic_mode
             fel.active_origin_zone = Int32(0)
         end

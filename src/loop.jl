@@ -57,12 +57,16 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
         result === nothing && break   # FEL exhausted
 
         cev, t = result
-        t > t_end && break
+        if t > t_end
+            SimCore.release_packed_event!(cev.packed)
+            break
+        end
 
         throttle!(clock, t)          # honour speed setting (pause / real-time / fastest)
         world.time = t
 
         dispatch_packed!(world, fel, configs, rng, cev.packed, t; pipeline=pipeline, sync_bufs=sync_bufs)
+        SimCore.release_packed_event!(cev.packed)
 
         # Automated warmup: flip flag after warmup_n departures
         # world.stats.total_departures is always incremented by record_departure!,
@@ -109,7 +113,10 @@ function step_sim!(world::SimWorld, fel::FutureEventList,
     end
     world.time = t
 
+    ev_out = (cev.packed.flags & 0x02) != 0x00 ? cev.inner : nothing
     dispatch_packed!(world, fel, configs, rng, cev.packed, t; pipeline=pipeline, sync_bufs=sync_bufs)
-    return (event = cev.inner, t = t)
+    ev_ret = ev_out === nothing ? cev.inner : ev_out
+    SimCore.release_packed_event!(cev.packed)
+    return (event = ev_ret, t = t)
 end
 
