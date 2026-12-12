@@ -46,10 +46,5 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v2
-      - name: Add unregistered SimCore dependency from GitHub
-        run: |
-          julia --project=. -e '
-            using Pkg
-            Pkg.add(PackageSpec(url="https://github.com/SouKot/SimCore.jl.git"))'
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
