@@ -2781,7 +2781,7 @@ function pause_zone!(world::SimWorld, zid::Int, t::Float64)
     for (_, k) in world.entity_kinematics
         if k.zone_id == zid
             k.base_distance = kinematics_distance(k, t)
-            k.base_time = t
+            k.last_update_time = t
             k.current_speed = 0.0
         end
     end
@@ -2807,7 +2807,7 @@ function resume_zone!(world::SimWorld, fel::FutureEventList, configs::Dict{Int,Z
             end
             spd = k.nominal_speed > 0.0 ? k.nominal_speed : zs.nominal_speed
             k.current_speed = spd
-            k.base_time = t
+            k.last_update_time = t
             rem = max(0.0, k.path_length - k.base_distance)
             dt = spd > 0.0 ? rem / spd : 0.0
             k.exit_event_id = schedule!(fel, ProcessComplete(uid, zid, t + dt), t + dt)

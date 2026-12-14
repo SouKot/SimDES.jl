@@ -48,6 +48,8 @@ jobs:
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
+        env:
+          JULIA_NUM_THREADS: ${{ matrix.os == 'ubuntu-latest' && '4' || '1' }}
         with:
           coverage: ${{ matrix.os == 'ubuntu-latest' && matrix.version == '1.12' }}
       - uses: julia-actions/julia-processcoverage@v1
