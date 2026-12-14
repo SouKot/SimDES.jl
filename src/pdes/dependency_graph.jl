@@ -1,7 +1,7 @@
 """
     dependency_graph.jl — SubModel Dependency Graph & Conservative Promise Horizons
 
-Implements InControl ERS / Chandy–Misra–Bryant style directed dependency edges
+Implements Chandy–Misra–Bryant style directed dependency edges
 and conservative lookahead promises (`SetPromise` / `T_safe(B)`) between `SubModel`
 partitions in `SimDES`.
 
@@ -149,7 +149,7 @@ end
 """
     propagate_promises!(graph::SubModelDependencyGraph, local_next_ps::Vector{Int64})
 
-Compute transitive Chandy–Misra–Bryant / ERS promises across `graph` given each
+Compute transitive Chandy–Misra–Bryant promises across `graph` given each
 SubModel's current local earliest event timestamp `local_next_ps[sm]`.
 Even if a downstream `SubModel` `B` currently has an empty local FEL (`local_next_ps[B] == typemax(Int64)`),
 it can receive an event from upstream `A` at `T_promise(A -> B)` and subsequently emit to `C` at

@@ -90,13 +90,6 @@ on_detector_trip!
 PDESWorkerSlot
 PersistentPDESWorkerPool
 get_pdes_worker_pool
-ErsDESEngine
-ErsJob
-sync_ers_to_world!
-set_ers_routing_override!
-reroute_ers_avoid_zones!
-ers_submodel_telemetry
-ers_promise_telemetry
 ```
 
 ---

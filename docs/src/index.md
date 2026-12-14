@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml)
 [![Version](https://juliahub.com/docs/packages/SimDES/version.svg)](https://juliahub.com/ui/Packages/SimDES/0.1.0)
+[![Coverage](https://codecov.io/gh/SouKot/SimDES.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/SouKot/SimDES.jl)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 
 ```@raw html
@@ -38,7 +39,6 @@ Every component in `SimDES.jl` is grounded in closed-form numerical mathematics 
    - Contiguous `FlatBinaryMinHeap` FEL ordered by picosecond-quantized `EventKey` (supporting zero-allocation `PackedEvent` scheduling via `schedule_packed!`).
    - `SerialDESEngine` with deterministic bit-for-bit replay parity.
    - Multi-threaded `ConservativePDESEngine` with `SubModelPartition` shards, promise horizons (`SubModelDependencyGraph`), lock-free `LockFreeMPSCQueue` cross-partition handoffs, and EWMA event-density gating.
-   - Optional external `SimDES.ERS` backend (`ErsDESEngine`) when the native InControl ERS library is initialized.
    - Dynamic state-dependent routing (`DynamicPolicyRoute`), `HookContext` command application (`apply_hook_commands!`), and configurable multi-port intake arbitration (`:slot_order`, `:round_robin`, `:longest_queue`, `:highest_fill`).
 4. **Makie Package Extension (`SimDESMakieExt`):**
    - 2D process network schematics with flow vectors (`simplot`).

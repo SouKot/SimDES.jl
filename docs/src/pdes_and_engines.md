@@ -1,6 +1,6 @@
 # Parallel DES, Engines & Routing Extensions (`v0.2.0`)
 
-`SimDES.jl v0.2.0` introduces a deterministic total-order Future Event List, a swappable `AbstractDESEngine` abstraction supporting multi-threaded Conservative PDES execution, an optional external `SimDES.ERS` backend (`ErsDESEngine`), dynamic policy routing, and multi-port intake arbitration.
+`SimDES.jl v0.2.0` introduces a deterministic total-order Future Event List, a swappable `AbstractDESEngine` abstraction supporting multi-threaded Conservative PDES execution, dynamic policy routing, and multi-port intake arbitration.
 
 ---
 
@@ -28,8 +28,6 @@ All engine implementations advance a model via `step_des_engine_until!(engine, w
    * **Two-Phase Handoff**: Cross-partition arrivals enqueue typed `CrossSubModelSyncEvent` messages on the target shard's lock-free MPSC inbox without contending on shared dictionaries.
    * **Adaptive EWMA Gating**: Monitors events per window and dynamically toggles between parallel multi-worker execution (`PersistentPDESWorkerPool`) and low-overhead serial windows when activity is sparse.
    * **Master State Sync**: `sync_submodel_worlds_to_master!` and `consolidate_to_serial_fel!` reconcile distributed shard state back into a master `SimWorld` / `FutureEventList`.
-3. **Optional `SimDES.ERS` (`ErsDESEngine`)**:
-   Wraps the external InControl ERS engine C/C++ shared library when explicitly initialized via `SimDES.ERS.initialize!()`, mapping partition submodels, promises, and `ErsJob` components to native ERS simulators while mirroring zone telemetry and supporting dynamic detector-trip route overrides (`on_detector_trip!`, `reroute_ers_avoid_zones!`). `SimDES` operates in pure Julia without loading ERS unless initialized.
 
 ---
 

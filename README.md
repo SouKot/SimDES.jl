@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml?query=branch%3Amain)
 [![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://SouKot.github.io/SimDES.jl/dev/)
+[![Coverage](https://codecov.io/gh/SouKot/SimDES.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/SouKot/SimDES.jl)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 
 **A discrete-event simulation engine in Julia for queueing networks, material handling, and parallel DES execution, verified against closed-form analytical queueing theory.**
@@ -72,7 +73,7 @@ println("Mean System Wait W: ", round(summary.W; digits=3))
    - Free-flow, Zero-Pressure Accumulation (ZPA), and indexing conveyors with strict non-overlapping headway and upstream backpressure.
 3. **Deterministic Total-Order FEL & Parallel PDES**:
    - `FlatBinaryMinHeap`: Contiguous array-backed binary min-heap ordered by picosecond `EventKey`, supporting zero-boxing `schedule_packed!`.
-   - `SerialDESEngine` & `ConservativePDESEngine`: Swappable `AbstractDESEngine` layer with cache-isolated `SubModelPartition` shards, `SubModelDependencyGraph` promise horizons, lock-free `LockFreeMPSCQueue` handoffs, `DynamicPolicyRoute`, multi-port `intake_mode`, and optional `SimDES.ERS` backend support (`ErsDESEngine`).
+   - `SerialDESEngine` & `ConservativePDESEngine`: Swappable `AbstractDESEngine` layer with cache-isolated `SubModelPartition` shards, `SubModelDependencyGraph` promise horizons, lock-free `LockFreeMPSCQueue` handoffs, `DynamicPolicyRoute`, and multi-port `intake_mode`.
 4. **Optional Makie Extension (`SimDESMakieExt`)**:
    Loads automatically with `CairoMakie` or `GLMakie` with zero graphics overhead in headless usage:
 

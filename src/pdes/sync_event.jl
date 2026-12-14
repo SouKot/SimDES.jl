@@ -1,8 +1,8 @@
 """
     sync_event.jl — Two-Phase Cross-SubModel SyncEvent & LockFreeMPSCQueue
 
-Implements InControl ERS's two-phase `ISyncEvent` handoff (`on_sender_side!` and
-`on_target_side!`) together with `libdes`'s multi-producer single-consumer (MPSC)
+Implements two-phase `SyncEvent` handoffs (`on_sender_side!` and
+`on_target_side!`) together with a multi-producer single-consumer (MPSC)
 cross-partition inbox queue (`LockFreeMPSCQueue`).
 
 When an entity or signal crosses from `SubModel` `A` (`sender_world`) to `SubModel` `B`

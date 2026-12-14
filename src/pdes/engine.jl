@@ -4,8 +4,8 @@
 Provides a swappable execution layer for `SimDES`:
 - `SerialDESEngine`: Single-heap execution using `FlatBinaryMinHeap` + `EventKey`.
 - `ConservativePDESEngine`: Shared-memory multi-threaded Conservative PDES engine
-  combining InControl ERS's `SubModel` / `Promise` / two-phase `SyncEvent` semantics
-  with `libdes`'s cache-isolated worker partitions and adaptive event-density gate.
+  combining Chandy–Misra–Bryant `SubModel` / `Promise` / two-phase `SyncEvent` semantics
+  with cache-isolated worker partitions and an adaptive event-density gate.
 """
 
 abstract type AbstractDESEngine end
@@ -22,7 +22,7 @@ wants_detector_hazard_zones(::AbstractDESEngine)::Bool = false
     on_detector_trip!(engine::AbstractDESEngine, world::SimWorld, hazard_zids::Set{Int}, t::Float64)
 
 Optional backend hook invoked when one or more virtual fire/smoke detectors trip at time `t`.
-Default implementation is a no-op; `ErsDESEngine` uses it to bypass hazard-adjacent lanes.
+Default implementation is a no-op; external coupled engine backends may override it to bypass hazard-adjacent lanes.
 """
 on_detector_trip!(::AbstractDESEngine, ::SimWorld, ::Set{Int}, ::Float64) = Dict{Int, RoutingPolicy}()
 

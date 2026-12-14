@@ -42,11 +42,6 @@ include("pdes/dependency_graph.jl")
 include("pdes/sync_event.jl")
 include("pdes/engine.jl")
 
-# Optional InControl ERS engine bindings (SimDES.ERS). Loads nothing until
-# SimDES.ERS.initialize!() is called, so SimDES works without the ERS library.
-include("ers/ers_bindings.jl")
-include("ers/ers_engine.jl")
-
 # ── Exports ───────────────────────────────────────────────────────────────────
 
 # FEL
@@ -108,8 +103,6 @@ export LockFreeMPSCQueue, push_sync_event!, drain_sync_events!
 export AbstractDESEngine, SerialDESEngine, SubModelPartition, ConservativePDESEngine
 export wants_detector_hazard_zones, on_detector_trip!
 export PDESWorkerSlot, PersistentPDESWorkerPool, get_pdes_worker_pool
-export ErsDESEngine, ErsJob, sync_ers_to_world!, set_ers_routing_override!, reroute_ers_avoid_zones!
-export ers_submodel_telemetry, ers_promise_telemetry
 export set_wire_delay!, get_wire_delay, step_des_engine_until!, sync_submodel_worlds_to_master!, consolidate_to_serial_fel!
 
 # ── Visualization extension hooks (implemented in SimDESMakieExt) ─────────────
