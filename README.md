@@ -147,6 +147,12 @@ julia --project=. examples/06_interactive_conveyor_makie.jl --gif
 
 ---
 
+## Companion 3D Desktop Studio (HERMES Studio)
+
+`SimDES.jl` is a 100% standalone Julia package with zero GUI dependencies. If you want an interactive 2D/3D visual modeling environment built on `SimDES.jl` (with 3D ZPA conveyors, coupled pedestrian crowd flow, live Dear ImGui/ImPlot charts, and embedded Julia scripting — 100% offline with zero telemetry), see [**HERMES Studio (Community Beta)**](https://github.com/SouKot/HERMES-Studio) and its [documentation portal](https://soukot.github.io/HERMES-Studio/).
+
+---
+
 ## Development Status, AI Disclosure & License
 
 `SimDES.jl` is currently in pre-`v1.0` development (`v0.2.0`). Core queueing primitives, event dispatch, and PDES parity are verified against closed-form formulas in [`test/runtests.jl`](test/runtests.jl); high-level builder APIs may still evolve before `v1.0`.
