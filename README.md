@@ -74,7 +74,11 @@ println("Mean System Wait W: ", round(summary.W; digits=3))
 3. **Deterministic Total-Order FEL & Parallel PDES**:
    - `FlatBinaryMinHeap`: Contiguous array-backed binary min-heap ordered by picosecond `EventKey`, supporting zero-boxing `schedule_packed!`.
    - `SerialDESEngine` & `ConservativePDESEngine`: Swappable `AbstractDESEngine` layer with cache-isolated `SubModelPartition` shards, `SubModelDependencyGraph` promise horizons, lock-free `LockFreeMPSCQueue` handoffs, `DynamicPolicyRoute`, and multi-port `intake_mode`.
-4. **Optional Makie Extension (`SimDESMakieExt`)**:
+4. **Manufacturing Operations, Flow Transformation & Material Handling (`v0.3.0`)**:
+   - **Reliability, Changeovers & Shifts**: Multi-mode `GeneralizedFailureModel` (`:operating_time`, `:calendar_time`, `:cycle_count` clocks across 8 distributions), declarative `SetupPolicy` changeover matrices, sparse `ShiftSchedule` calendars, 7-state residency + Roser active-period `compute_bottleneck_scores`, and `BlockAtOutlet` dead-end backpressure.
+   - **Flow Control & Routing**: `CombinerRuntime` (`:pack`, `:join`, `:batch`), `SeparatorRuntime` (`:unpack`, `:dismantle`, `:clone`), `DiverterRuntime` with 8 declarative routing strategies (`LowestUtilizationRoute`, `MostFreeCapacityRoute`, `SequencePatternRoute`, `AttributeRuleRoute`, `PriorityBandRoute`, etc.).
+   - **Material Handling & Shared Labor**: Multi-network `PathNetworkRuntime` (Dijkstra + runtime A* rerouting, `ControlAreaState`, `detect_deadlock_cycle`), standalone `ResourcePoolRuntime` (stationary & walking operators), 3D `StorageRackRuntime` (`bay × level × depth`), and `TransporterRuntime` (`:automatic` AGVs and `:manual` driver-coupled forklifts/tuggers).
+5. **Optional Makie Extension (`SimDESMakieExt`)**:
    Loads automatically with `CairoMakie` or `GLMakie` with zero graphics overhead in headless usage:
 
    ```julia
@@ -155,7 +159,7 @@ julia --project=. examples/06_interactive_conveyor_makie.jl --gif
 
 ## Development Status, AI Disclosure & License
 
-`SimDES.jl` is currently in pre-`v1.0` development (`v0.2.0`). Core queueing primitives, event dispatch, and PDES parity are verified against closed-form formulas in [`test/runtests.jl`](test/runtests.jl); high-level builder APIs may still evolve before `v1.0`.
+`SimDES.jl` is currently in pre-`v1.0` development (`v0.3.0`). Core queueing primitives, event dispatch, manufacturing flow control, and PDES parity are verified against closed-form formulas and analytical invariants in [`test/runtests.jl`](test/runtests.jl); high-level builder APIs may still evolve before `v1.0`.
 
 Portions of this codebase were developed with AI pair-programming assistance under human engineering review and analytical test verification.
 

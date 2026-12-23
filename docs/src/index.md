@@ -3,7 +3,7 @@
 *Mathematically verified discrete-event simulation engine with analytical queueing benchmarks, conveyor kinematics, and Makie visualization recipes.*
 
 [![CI](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/SouKot/SimDES.jl/actions/workflows/CI.yml)
-[![Version](https://juliahub.com/docs/packages/SimDES/version.svg)](https://juliahub.com/ui/Packages/SimDES/0.1.0)
+[![Version](https://juliahub.com/docs/packages/SimDES/version.svg)](https://juliahub.com/ui/Packages/General/SimDES)
 [![Coverage](https://codecov.io/gh/SouKot/SimDES.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/SouKot/SimDES.jl)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 
@@ -40,7 +40,11 @@ Every component in `SimDES.jl` is grounded in closed-form numerical mathematics 
    - `SerialDESEngine` with deterministic bit-for-bit replay parity.
    - Multi-threaded `ConservativePDESEngine` with `SubModelPartition` shards, promise horizons (`SubModelDependencyGraph`), lock-free `LockFreeMPSCQueue` cross-partition handoffs, and EWMA event-density gating.
    - Dynamic state-dependent routing (`DynamicPolicyRoute`), `HookContext` command application (`apply_hook_commands!`), and configurable multi-port intake arbitration (`:slot_order`, `:round_robin`, `:longest_queue`, `:highest_fill`).
-4. **Makie Package Extension (`SimDESMakieExt`):**
+4. **Manufacturing Operations, Flow Transformation & Material Handling (`v0.3.0`):**
+   - **Generalized Reliability, Changeovers & Shifts:** `GeneralizedFailureModel` (`:operating_time`, `:calendar_time`, `:cycle_count` clocks across 8 distributions), sequence-dependent `SetupPolicy`, sparse `ShiftSchedule` calendars, 7-state residency + Roser active-period `compute_bottleneck_scores`, and `BlockAtOutlet` dead-end blocking.
+   - **Flow Transformation & Decision Hubs:** `CombinerRuntime` (`:pack`, `:join`, `:batch`), `SeparatorRuntime` (`:unpack`, `:dismantle`, `:clone`), and `DiverterRuntime` with 8 declarative routing policies.
+   - **Path Networks, Shared Labor, 3D Racks & Transporters:** Multi-network `PathNetworkRuntime` (Dijkstra + runtime A* rerouting, control areas, deadlock detection), `ResourcePoolRuntime`, 3D `StorageRackRuntime` (`bay × level × depth`), and `TransporterRuntime` (`:automatic` and `:manual` fleets with battery & dock orientation).
+5. **Makie Package Extension (`SimDESMakieExt`):**
    - 2D process network schematics with flow vectors (`simplot`).
    - Discrete step-charts of queue occupancy over simulated time (`plot_queue_history`).
    - Server state schedules and Gantt timelines (`plot_gantt`).
@@ -64,9 +68,9 @@ Pkg.add("GLMakie") # or Pkg.add("CairoMakie")
 
 ---
 
-## Early Stage Advisory (`v0.2.0`)
+## Early Stage Advisory (`v0.3.0`)
 
-> **Notice:** `SimDES.jl` is currently at version `v0.2.0`. While all queueing invariants, analytical benchmarks, and deterministic PDES tests pass automated verification, the public API may experience refinements prior to `v1.0.0`. Users in numerical mathematics and operations research are encouraged to audit their models and file feedback on [GitHub Issues](https://github.com/SouKot/SimDES.jl/issues).
+> **Notice:** `SimDES.jl` is currently at version `v0.3.0`. While all queueing invariants, analytical benchmarks, manufacturing flow blocks, and deterministic PDES tests pass automated verification, the public API may experience refinements prior to `v1.0.0`. Users in numerical mathematics and operations research are encouraged to audit their models and file feedback on [GitHub Issues](https://github.com/SouKot/SimDES.jl/issues).
 
 ---
 
@@ -123,6 +127,8 @@ include("examples/06_interactive_conveyor_makie.jl")
 Pages = [
     "queueing_theory.md",
     "conveyors.md",
+    "manufacturing_and_flow.md",
+    "material_handling.md",
     "pdes_and_engines.md",
     "makie_recipes.md",
     "api.md",
