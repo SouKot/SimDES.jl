@@ -25,6 +25,7 @@ jobs:
       - uses: julia-actions/cache@v2
       - name: Configure doc environment
         run: |
+          rm -f docs/Manifest.toml
           julia --project=docs/ -e '
             using Pkg
             Pkg.develop(PackageSpec(path=pwd()))
