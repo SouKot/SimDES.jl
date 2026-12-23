@@ -61,6 +61,15 @@ Statistics are recorded and the entity is removed from the world.
 struct ExitSystem <: RoutingPolicy end
 
 """
+    BlockAtOutlet()
+
+Dead-end physical blocking policy: finished entities remain held at the station outlet
+or belt end-stop (`k.path_length` for conveyors, `zone.parked` for servers/queues)
+rather than silently vanishing when no downstream sink or station is connected.
+"""
+struct BlockAtOutlet <: RoutingPolicy end
+
+"""
     FixedRoute(to::Int)
 
 Route entity to a fixed downstream zone after service.
@@ -145,6 +154,78 @@ State-dependent routing policy evaluated at departure time:
 struct DynamicPolicyRoute{F} <: RoutingPolicy
     candidates :: Vector{Int}
     policy_fn  :: F
+end
+
+"""
+    LowestUtilizationRoute(candidates::Vector{Int})
+
+Route each entity to the candidate zone with the lowest instantaneous server utilization
+`busy_servers / max(1, num_servers)`, tie-broken by shortest total WIP (`queue_length + busy_servers`).
+"""
+struct LowestUtilizationRoute <: RoutingPolicy
+    candidates :: Vector{Int}
+end
+
+"""
+    MostFreeCapacityRoute(candidates::Vector{Int})
+
+Route each entity to the candidate zone with the largest remaining finite buffer capacity
+`capacity - (queue_length + busy_servers)`, tie-broken by lowest WIP.
+"""
+struct MostFreeCapacityRoute <: RoutingPolicy
+    candidates :: Vector{Int}
+end
+
+"""
+    SequencePatternRoute(candidates::Vector{Int}, pattern::Vector{Int})
+
+Weighted deterministic cycle routing across `candidates`, emitting `pattern[i]` consecutive
+entities to `candidates[i]` before advancing to the next candidate.
+"""
+mutable struct SequencePatternRoute <: RoutingPolicy
+    candidates :: Vector{Int}
+    pattern    :: Vector{Int}
+    cursor     :: Int
+    step_count :: Int
+end
+SequencePatternRoute(candidates::Vector{Int}, pattern::Vector{Int}) =
+    SequencePatternRoute(candidates, pattern, 1, 0)
+
+"""
+    AttributeRuleSpec(attr, op, value, target_zone)
+
+Declarative predicate matching an entity's attribute (`attr`) against `value` using
+`op ∈ (:eq, :ne, :lt, :le, :gt, :ge, :in, :contains)` to direct to `target_zone`.
+"""
+struct AttributeRuleSpec
+    attr        :: String
+    op          :: Symbol
+    value       :: Any
+    target_zone :: Int
+end
+
+"""
+    AttributeRuleRoute(rules::Vector{AttributeRuleSpec}, default_zone::Int=0)
+
+Evaluate ordered declarative attribute rules on an entity and route to the first matching
+rule's `target_zone`, falling back to `default_zone` when no rule matches.
+"""
+struct AttributeRuleRoute <: RoutingPolicy
+    rules        :: Vector{AttributeRuleSpec}
+    default_zone :: Int
+end
+AttributeRuleRoute(rules::Vector{AttributeRuleSpec}) = AttributeRuleRoute(rules, 0)
+
+"""
+    PriorityBandRoute(min_priorities::Vector{Int}, candidates::Vector{Int}, default_zone::Int=0)
+
+Route entities whose integer priority satisfies `priority >= min_priorities[i]` to
+`candidates[i]` (checked in order), falling back to `default_zone`.
+"""
+struct PriorityBandRoute <: RoutingPolicy
+    min_priorities :: Vector{Int}
+    candidates     :: Vector{Int}
+    default_zone   :: Int
 end
 
 # ── Non-Homogeneous Poisson Process schedule ───────────────────────────────────
@@ -330,6 +411,78 @@ struct BernoulliFailure <: FailureModel
     β :: Float64   # repair rate   [repairs per time unit]
 end
 
+"""
+    FailureDistSpec(kind, p1[, p2=0.0, p3=0.0])
+
+Concrete, allocation-free statistical distribution descriptor for TTF, TTR, and setups.
+Supported kinds: `:constant`, `:exponential`, `:weibull`, `:lognormal`, `:gamma`,
+`:triangular`, `:uniform`, `:normal`.
+"""
+struct FailureDistSpec
+    kind :: Symbol
+    p1   :: Float64
+    p2   :: Float64
+    p3   :: Float64
+end
+FailureDistSpec(kind::Symbol, p1::Real) = FailureDistSpec(kind, Float64(p1), 0.0, 0.0)
+FailureDistSpec(kind::Symbol, p1::Real, p2::Real) = FailureDistSpec(kind, Float64(p1), Float64(p2), 0.0)
+FailureDistSpec(kind::Symbol, p1::Real, p2::Real, p3::Real) = FailureDistSpec(kind, Float64(p1), Float64(p2), Float64(p3))
+
+"""
+    FailureProfile(name, clock_mode, ttf, ttr; interruption_policy=INTERRUPT_PREEMPT_RESUME, pause_off_shift=true)
+
+Single failure mode attached to a station or resource pool (`clock_mode` ∈
+`:operating_time`, `:calendar_time`, `:cycle_count`).
+"""
+struct FailureProfile
+    name                :: Symbol
+    clock_mode          :: Symbol
+    ttf                 :: FailureDistSpec
+    ttr                 :: FailureDistSpec
+    interruption_policy :: InterruptionPolicy
+    pause_off_shift     :: Bool
+end
+
+FailureProfile(; name::Symbol=:breakdown,
+                 clock_mode::Symbol=:operating_time,
+                 ttf::FailureDistSpec=FailureDistSpec(:exponential, 3600.0),
+                 ttr::FailureDistSpec=FailureDistSpec(:exponential, 120.0),
+                 interruption_policy::InterruptionPolicy=INTERRUPT_PREEMPT_RESUME,
+                 pause_off_shift::Bool=true) =
+    FailureProfile(name, clock_mode, ttf, ttr, interruption_policy, pause_off_shift)
+
+"""
+    GeneralizedFailureModel(profiles::Vector{FailureProfile}) <: FailureModel
+
+Multi-mode stochastic reliability model supporting operating-time, calendar-time,
+and cycle-count failure clocks across Exponential, Weibull, Lognormal, Gamma,
+Triangular, Uniform, Normal, and Constant TTF/TTR distributions.
+"""
+struct GeneralizedFailureModel <: FailureModel
+    profiles :: Vector{FailureProfile}
+end
+
+"""
+    SetupPolicy(; attribute_key=:sku, matrix=Dict(), default_changeover=nothing,
+                  first_part_setup=false, interruption_policy=INTERRUPT_PREEMPT_RESUME)
+
+Sequence-dependent changeover matrix specification keyed on an entity attribute.
+"""
+struct SetupPolicy
+    attribute_key       :: Symbol
+    matrix              :: Dict{Tuple{Symbol, Symbol}, FailureDistSpec}
+    default_changeover  :: Union{Nothing, FailureDistSpec}
+    first_part_setup    :: Bool
+    interruption_policy :: InterruptionPolicy
+end
+
+SetupPolicy(; attribute_key::Symbol=:sku,
+              matrix::Dict{Tuple{Symbol, Symbol}, FailureDistSpec}=Dict{Tuple{Symbol, Symbol}, FailureDistSpec}(),
+              default_changeover::Union{Nothing, FailureDistSpec}=nothing,
+              first_part_setup::Bool=false,
+              interruption_policy::InterruptionPolicy=INTERRUPT_PREEMPT_RESUME) =
+    SetupPolicy(attribute_key, matrix, default_changeover, first_part_setup, interruption_policy)
+
 """Construct a `FailureModel` from legacy `failure_rate`/`repair_rate` kwargs."""
 _failure_from_kwargs(failure_rate::Float64, repair_rate::Float64) =
     failure_rate > 0.0 ? BernoulliFailure(failure_rate, repair_rate) : NoFailure()
@@ -399,6 +552,8 @@ struct ZoneConfig
     nominal_speed           :: Float64
     is_conveyor             :: Bool
     conveyor_gap            :: Float64               # clear gap between products [m] (accumulating/indexing)
+    setup_policy            :: Union{Nothing, SetupPolicy}
+    shift_schedule_name     :: Symbol
 end
 
 # Backward-compatible 11-argument positional constructor
@@ -408,14 +563,29 @@ ZoneConfig(id::Int, num_servers::Int, capacity::Int, service_dist::ServiceDist,
            failures::FailureModel, fork_join::Union{Nothing, ForkJoinConfig}) =
     ZoneConfig(id, num_servers, capacity, service_dist, arrival, lookahead, downstream,
                routing, queue_discipline, failures, fork_join,
-               nothing, :slot_order, :free_flow, 0.5, 1.0, :standard, 5.0, 1.5, false, 0.0)
+               nothing, :slot_order, :free_flow, 0.5, 1.0, :standard, 5.0, 1.5, false, 0.0,
+               nothing, Symbol(""))
+
+# Backward-compatible 21-argument positional constructor
+ZoneConfig(id::Int, num_servers::Int, capacity::Int, service_dist::ServiceDist,
+           arrival::ArrivalProcess, lookahead::Float64, downstream::Vector{Int},
+           routing::RoutingPolicy, queue_discipline::QueueDiscipline,
+           failures::FailureModel, fork_join::Union{Nothing, ForkJoinConfig},
+           custom_discipline::Union{Nothing, Function}, intake_mode::Symbol, conveyor_mode::Symbol,
+           conveyor_pitch::Float64, conveyor_index_interval::Float64, process_mode::Symbol,
+           path_length::Float64, nominal_speed::Float64, is_conveyor::Bool, conveyor_gap::Float64) =
+    ZoneConfig(id, num_servers, capacity, service_dist, arrival, lookahead, downstream,
+               routing, queue_discipline, failures, fork_join,
+               custom_discipline, intake_mode, conveyor_mode, conveyor_pitch, conveyor_index_interval,
+               process_mode, path_length, nominal_speed, is_conveyor, conveyor_gap,
+               nothing, Symbol(""))
 
 function ZoneConfig(;
         id::Int,
         num_servers::Int  = 1,
         capacity::Int     = typemax(Int),
-        service_dist::ServiceDist = deterministic_service(1.0),
         # ── Legacy backward-compat kwargs (auto-converted to typed args) ──
+        service_dist::ServiceDist = deterministic_service(1.0),
         arrival_rate::Float64  = 0.0,
         arrival_schedule       = nothing,
         failure_rate::Float64  = 0.0,
@@ -438,7 +608,9 @@ function ZoneConfig(;
         path_length::Real       = 5.0,
         nominal_speed::Real     = 1.5,
         is_conveyor::Bool       = false,
-        conveyor_gap::Real      = 0.0)
+        conveyor_gap::Real      = 0.0,
+        setup_policy::Union{Nothing, SetupPolicy} = nothing,
+        shift_schedule_name::Union{Symbol, AbstractString} = Symbol(""))
 
     num_servers > 0     || throw(ArgumentError("num_servers must be ≥ 1"))
     capacity > 0        || throw(ArgumentError("capacity must be ≥ 1"))
@@ -456,7 +628,8 @@ function ZoneConfig(;
                custom_discipline, intake_mode, conveyor_mode,
                Float64(conveyor_pitch), Float64(conveyor_index_interval),
                process_mode, Float64(path_length), Float64(nominal_speed), is_conveyor,
-               Float64(conveyor_gap))
+               Float64(conveyor_gap), setup_policy,
+               shift_schedule_name isa Symbol ? shift_schedule_name : Symbol(strip(shift_schedule_name)))
 end
 
 function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)
@@ -506,6 +679,9 @@ function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)
     elseif rt isa FixedRoute
         zone.routing_kind = 0x01
         zone.fixed_route_to = rt.to
+    elseif rt isa BlockAtOutlet
+        zone.routing_kind = 0x03
+        zone.fixed_route_to = 0
     else
         zone.routing_kind = 0x02
         zone.fixed_route_to = 0

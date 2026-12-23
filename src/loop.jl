@@ -77,6 +77,14 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
         end
     end
 
+    if isfinite(t_end)
+        for (zid, zone) in world.zone_states
+            if zone.last_event_time < t_end
+                _update_time_averages!(world, zone, zid, t_end; pipeline=pipeline)
+            end
+        end
+    end
+
     return world.stats
 end
 

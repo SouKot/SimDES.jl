@@ -1300,4 +1300,8 @@ include("test_makie_ext.jl")
 # ── README Snippets Verification ──────────────────────────────────────────────
 include("test_readme_snippets.jl")
 include("test_ext_event_lifecycle.jl")
+include("test_dead_end_blocking.jl")
+include("test_v22a_manufacturing_mechanics.jl")
+include("test_v22b_flow_blocks.jl")
+include("test_v22c_material_handling.jl")
 include("test_comprehensive_coverage.jl")

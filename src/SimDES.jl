@@ -22,7 +22,8 @@ module SimDES
 using SimCore
 using SimCore: EventKindTag, EV_NULL, EV_ENTITY_ARRIVAL, EV_PROCESS_COMPLETE, EV_TRANSFER_OUT,
                EV_RESOURCE_FAILURE, EV_SCHEDULED_CHANGE, EV_LOADING_START, EV_LOADING_COMPLETE,
-               EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT
+               EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT,
+               EV_SETUP_COMPLETE, EV_TRANSPORTER_ARRIVE, EV_RESOURCE_GRANTED, EV_RACK_READY
 import SimCore: cancel!   # explicit import so fel.jl extends SimCore.cancel!
                           # (not a new SimDES-local binding, which would cause ambiguity)
 import DataStructures: enqueue!, dequeue!, dequeue_pair!, isempty
@@ -33,7 +34,17 @@ using Random: AbstractRNG, MersenneTwister, Xoshiro, default_rng
 # ── Source files ──────────────────────────────────────────────────────────────
 include("fel.jl")
 include("zone.jl")
+include("failures.jl")
+include("setup.jl")
+include("shifts.jl")
 include("port_intake.jl")
+include("combiner.jl")
+include("separator.jl")
+include("diverter.jl")
+include("path_network.jl")
+include("resources.jl")
+include("storage_rack.jl")
+include("transporter.jl")
 include("dispatch.jl")
 include("warmup.jl")
 include("loop.jl")
@@ -55,10 +66,39 @@ export FutureEventList, FlatBinaryMinHeap, HeapNode,
 export ZoneConfig, ServiceDist, build_world!
 export exponential_service, deterministic_service, erlang_service
 
-# Phase 2C + 7E: routing policies
-export RoutingPolicy, ExitSystem, FixedRoute, ProbRoute
+# Phase 2C + 7E + V2.2b: routing policies & flow transformation blocks
+export RoutingPolicy, ExitSystem, BlockAtOutlet, FixedRoute, ProbRoute
 export ShortestQueueRoute, RoundRobinRoute, DynamicPolicyRoute
+export LowestUtilizationRoute, MostFreeCapacityRoute, SequencePatternRoute
+export AttributeRuleSpec, AttributeRuleRoute, PriorityBandRoute
 export sample_destination
+export BOMPortSpec, AttributeMergeRule, CombinerConfig, CombinerZoneState, CombinerRuntime
+export register_combiner!, register_combiner_input_port!
+export DismantleEntry, SeparatorConfig, SeparatorZoneState, SeparatorRuntime
+export register_separator!
+export DiverterConfig, DiverterZoneState, DiverterRuntime
+export register_diverter!
+
+# V2.2c: Path networks, shared resources, storage racks & transporters
+export PathNode, PathEdge, ControlAreaState, PathNetworkRuntime
+export register_path_network!, get_path_network, rebuild_shortest_paths!,
+       compute_path!, shortest_path_distance, set_edge_blocked!, set_node_blocked!,
+       try_claim_node!, release_node!, try_claim_area!, release_area!, detect_deadlock_cycle
+export PHASE_SETUP, PHASE_PROCESS, PHASE_REPAIR, PHASE_DRIVER, PHASE_RACK_LIFT, PHASE_RETURN_HOME
+export ResourceRequirement, ResourceUnitState, ResourcePoolConfig, ResourcePoolRuntime
+export register_resource_pool!, get_resource_pool_runtime,
+       register_station_resource_requirements!, request_resource!,
+       release_resource_units!, resource_pool_state_percentages
+export RackSlot, StorageRackConfig, StorageRackRuntime
+export register_storage_rack!, rack_slot_at, rack_capacity, rack_occupancy,
+       rack_open_count, rack_has_open_slot, rack_slot_world_pos,
+       select_putaway_slot, select_retrieve_slot
+export TR_EV_NODE_STEP, TR_EV_LOAD_DONE, TR_EV_UNLOAD_DONE,
+       TR_EV_CHARGE_DONE, TR_EV_DRIVER_BOARDED, TR_EV_DRIVER_DISMOUNT
+export WireTransportBinding, TransporterVehicle, TransportJob,
+       TransporterConfig, TransporterRuntime
+export register_transporter!, get_transporter_runtime, register_wire_transport!,
+       register_station_dock!, submit_wire_transport!, transporter_state_percentages
 
 # Phase 2C: NHPP
 export ArrivalRateSchedule, rate_at, next_nhpp_arrival
@@ -72,8 +112,11 @@ export QueueDiscipline, FIFO, PRIORITY_HOL, LIFO, EDD, SPT
 # Sprint 2D: ArrivalProcess hierarchy (replaces flat arrival_rate/arrival_schedule fields)
 export ArrivalProcess, NoArrival, PoissonArrival, NHPPArrival
 
-# Sprint 2D: FailureModel hierarchy (replaces flat failure_rate/repair_rate fields)
-export FailureModel, NoFailure, BernoulliFailure
+# Sprint 2D + V2.2a: FailureModel, SetupPolicy, ShiftRuntime & Manufacturing Metrics
+export FailureModel, NoFailure, BernoulliFailure,
+       FailureDistSpec, FailureProfile, GeneralizedFailureModel, sample_dist,
+       SetupPolicy, evaluate_setup_duration, init_failure_clocks!, init_shift_schedules!,
+       compute_bottleneck_scores
 
 # Dispatch (generic — users can extend with their own methods)
 export dispatch!, dispatch_packed!, apply_hook_commands!, enqueue_control_bindings!

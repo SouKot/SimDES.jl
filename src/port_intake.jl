@@ -29,12 +29,24 @@ end
     return SimCore.EntityHandle(Int32(uid), UInt8(2))
 end
 
+@inline function _des_can_pull_from_zone(zs::ZoneState)::Bool
+    isempty(zs.queue) && return false
+    zs.is_conveyor && return false
+    # Passive custom-process queues are pullable; active push stations
+    # (standard processing with downstream push routing or active service slots)
+    # hold items for their own server and must never be bypassed by downstream pulls.
+    if zs.process_mode !== :custom
+        (!isempty(zs.in_service) || zs.routing_kind != 0x00) && return false
+    end
+    return true
+end
+
 function _des_pull_slot_order!(world::SimWorld, h::SimCore.EntityHandle, psym::Symbol)::SimCore.EntityHandle
     for w in _des_in_port_wires(world, h, psym)
         qzid = _des_peer_zone_id(world, w.peer_handle)
         qzid <= 0 && continue
         zs = get(world.zone_states, qzid, nothing)
-        (zs === nothing || isempty(zs.queue)) && continue
+        (zs === nothing || !_des_can_pull_from_zone(zs)) && continue
         return _des_dequeue_zone_head!(zs, first(zs.queue))
     end
     return SimCore.INVALID_HANDLE
@@ -52,7 +64,7 @@ function _des_pull_round_robin!(world::SimWorld, h::SimCore.EntityHandle, psym::
             qzid = _des_peer_zone_id(world, w.peer_handle)
             qzid <= 0 && continue
             zs = get(world.zone_states, qzid, nothing)
-            (zs === nothing || isempty(zs.queue)) && continue
+            (zs === nothing || !_des_can_pull_from_zone(zs)) && continue
             pulled = _des_dequeue_zone_head!(zs, first(zs.queue))
             if isvalid(pulled)
                 world.port_directory.round_robin_cursors[(h, psym)] = slot_idx
@@ -71,7 +83,7 @@ function _des_pull_longest!(world::SimWorld, h::SimCore.EntityHandle, psym::Symb
         qzid = _des_peer_zone_id(world, w.peer_handle)
         qzid <= 0 && continue
         zs = get(world.zone_states, qzid, nothing)
-        (zs === nothing || isempty(zs.queue)) && continue
+        (zs === nothing || !_des_can_pull_from_zone(zs)) && continue
         qlen = zs.queue_length
         if qlen > best_len
             best_len = qlen
@@ -91,7 +103,7 @@ function _des_pull_highest_fill!(world::SimWorld, h::SimCore.EntityHandle, psym:
         qzid = _des_peer_zone_id(world, w.peer_handle)
         qzid <= 0 && continue
         zs = get(world.zone_states, qzid, nothing)
-        (zs === nothing || isempty(zs.queue)) && continue
+        (zs === nothing || !_des_can_pull_from_zone(zs)) && continue
         fr = zs.capacity <= 0 ? 1.0 : clamp(Float64(zs.queue_length + zs.busy_servers) / Float64(zs.capacity), 0.0, 1.0)
         if fr > best_fill
             best_fill = fr

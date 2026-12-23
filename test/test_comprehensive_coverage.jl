@@ -670,4 +670,28 @@ using SimDES
         @test w_cyc.stats.total_departures >= 1
     end
 
+    @testset "9. Push-Routing Station Queue Never Stolen by Downstream Pull or Diverter" begin
+        w_no_steal = SimWorld(seed = 909)
+        c_srv = ZoneConfig(id = 1, capacity = 50, num_servers = 1,
+                           arrival = PoissonArrival(0.8),
+                           service_dist = deterministic_service(1.0),
+                           routing = FixedRoute(2))
+        c_div = ZoneConfig(id = 2, capacity = typemax(Int), num_servers = 10,
+                           service_dist = deterministic_service(0.0),
+                           routing = ExitSystem())
+        cfgs_ns = Dict(1 => c_srv, 2 => c_div)
+        build_world!(w_no_steal, c_srv, c_div)
+        SimDES.register_diverter!(w_no_steal, DiverterConfig(zone_id = 2, out_ports = [("out_1", 0)]))
+        h_s = SimCore.register_entity_handle!(w_no_steal, "srv1", :zone; zone_id = 1)
+        h_d = SimCore.register_entity_handle!(w_no_steal, "div2", :zone; zone_id = 2)
+        SimCore.register_port_wire!(w_no_steal, h_s, :out_flow, h_d, :in_flow)
+        fel_ns = FutureEventList(deterministic_mode = true)
+        schedule!(fel_ns, EntityArrival(new_entity_id!(w_no_steal, 1), 1, 0.01, 0, true), 0.01)
+        eng_ns = SerialDESEngine(fel_ns)
+        step_des_engine_until!(eng_ns, w_no_steal, cfgs_ns, 120.0)
+        @test w_no_steal.zone_stats[1].total_departures > 50
+        @test w_no_steal.zone_stats[1].total_departures == w_no_steal.zone_stats[2].total_departures
+        @test !isvalid(SimDES._des_pull_slot_order!(w_no_steal, h_d, :in_flow))
+    end
+
 end

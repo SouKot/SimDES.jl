@@ -400,6 +400,7 @@ end
     s.uptime                = 0.0
     s.warmup_complete       = warmup_complete
     s.recent_sample_cursor  = 0
+    SimCore.reset_residency!(s.residency)
     return s
 end
 
@@ -417,6 +418,20 @@ end
     dst.elapsed_sim_time      += src.elapsed_sim_time
     dst.busy_time             += src.busy_time
     dst.uptime                += src.uptime
+    dst.residency.off_shift_time        += src.residency.off_shift_time
+    dst.residency.failed_time           += src.residency.failed_time
+    dst.residency.paused_time           += src.residency.paused_time
+    dst.residency.blocked_time          += src.residency.blocked_time
+    dst.residency.setup_time            += src.residency.setup_time
+    dst.residency.working_time          += src.residency.working_time
+    dst.residency.waiting_resource_time += src.residency.waiting_resource_time
+    dst.residency.starved_time          += src.residency.starved_time
+    dst.residency.elapsed_time          += src.residency.elapsed_time
+    dst.residency.active_time           += src.residency.active_time
+    dst.residency.bottleneck_time       += src.residency.bottleneck_time
+    dst.residency.longest_active_streak = max(dst.residency.longest_active_streak, src.residency.longest_active_streak)
+    dst.residency.max_queue_len         = max(dst.residency.max_queue_len, src.residency.max_queue_len)
+    dst.residency.scrapped_count       += src.residency.scrapped_count
     return dst
 end
 
