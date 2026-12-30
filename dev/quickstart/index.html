@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="referrer" content="no-referrer"/><title>Quickstart (5 Minutes) · SimDES.jl</title><meta name="title" content="Quickstart (5 Minutes) · SimDES.jl"/><meta property="og:title" content="Quickstart (5 Minutes) · SimDES.jl"/><meta property="twitter:title" content="Quickstart (5 Minutes) · SimDES.jl"/><meta name="description" content="Documentation for SimDES.jl."/><meta property="og:description" content="Documentation for SimDES.jl."/><meta property="twitter:description" content="Documentation for SimDES.jl."/><meta property="og:url" content="https://SouKot.github.io/SimDES.jl/quickstart/"/><meta property="twitter:url" content="https://SouKot.github.io/SimDES.jl/quickstart/"/><link rel="canonical" href="https://SouKot.github.io/SimDES.jl/quickstart/"/><script data-outdated-warner src="../assets/warner.js"></script><link href="https://cdnjs.cloudflare.com/ajax/libs/lato-font/3.0.0/css/lato-font.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/juliamono/0.63.2/juliamono.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/fontawesome.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/solid.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/brands.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.8/katex.min.css" rel="stylesheet" type="text/css"/><script>documenterBaseURL=".."</script><script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js" data-main="../assets/documenter.js"></script><script src="../search_index.js"></script><script src="../siteinfo.js"></script><script src="../../versions.js"></script><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../assets/themes/catppuccin-mocha.css" data-theme-name="catppuccin-mocha"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../assets/themes/catppuccin-macchiato.css" data-theme-name="catppuccin-macchiato"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../assets/themes/catppuccin-frappe.css" data-theme-name="catppuccin-frappe"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../assets/themes/catppuccin-latte.css" data-theme-name="catppuccin-latte"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../assets/themes/documenter-dark.css" data-theme-name="documenter-dark" data-theme-primary-dark/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../assets/themes/documenter-light.css" data-theme-name="documenter-light" data-theme-primary/><script src="../assets/themeswap.js"></script></head><body><div id="documenter"><nav class="docs-sidebar"><div class="docs-package-name"><span class="docs-autofit"><a href="../">SimDES.jl</a></span></div><button class="docs-search-query input is-rounded is-small is-clickable my-2 mx-auto py-1 px-2" id="documenter-search-query">Search docs (Ctrl + /)</button><ul class="docs-menu"><li><a class="tocitem" href="../">Home</a></li><li class="is-active"><a class="tocitem" href>Quickstart (5 Minutes)</a><ul class="internal"><li><a class="tocitem" href="#1.-One-Line-Analytical-Queueing-Benchmark"><span>1. One-Line Analytical Queueing Benchmark</span></a></li><li><a class="tocitem" href="#2.-Building-a-Multi-Station-Topology-and-Tracing-It"><span>2. Building a Multi-Station Topology &amp; Tracing It</span></a></li><li><a class="tocitem" href="#3.-Event-by-Event-Stepping-(step_sim!)"><span>3. Event-by-Event Stepping (<code>step_sim!</code>)</span></a></li><li><a class="tocitem" href="#4.-Multi-Seed-Replications-and-95%-Student-t-Confidence-Intervals"><span>4. Multi-Seed Replications &amp; 95% Student-<span>$t$</span> Confidence Intervals</span></a></li></ul></li><li><a class="tocitem" href="../queueing_theory/">Queueing Theory Reference</a></li><li><a class="tocitem" href="../conveyors/">Conveyor Kinematics</a></li><li><a class="tocitem" href="../manufacturing_and_flow/">Manufacturing &amp; Flow Control</a></li><li><a class="tocitem" href="../material_handling/">Material Handling &amp; Resources</a></li><li><a class="tocitem" href="../hooks_and_custom_logic/">Hooks &amp; Custom Logic</a></li><li><a class="tocitem" href="../pdes_and_engines/">Parallel DES &amp; Engines</a></li><li><a class="tocitem" href="../makie_recipes/">Makie Visualization Recipes</a></li><li><a class="tocitem" href="../benchmarks_and_comparison/">Benchmarks &amp; Comparison</a></li><li><a class="tocitem" href="../examples/">Examples Gallery</a></li><li><a class="tocitem" href="../api/">API Reference</a></li></ul><div class="docs-version-selector field has-addons"><div class="control"><span class="docs-label button is-static is-size-7">Version</span></div><div class="docs-selector control is-expanded"><div class="select is-fullwidth is-size-7"><select id="documenter-version-selector"></select></div></div></div></nav><div class="docs-main"><header class="docs-navbar"><a class="docs-sidebar-button docs-navbar-link fa-solid fa-bars is-hidden-desktop" id="documenter-sidebar-button" href="#"></a><nav class="breadcrumb"><ul class="is-hidden-mobile"><li class="is-active"><a href>Quickstart (5 Minutes)</a></li></ul><ul class="is-hidden-tablet"><li class="is-active"><a href>Quickstart (5 Minutes)</a></li></ul></nav><div class="docs-right"><a class="docs-navbar-link" href="https://github.com/SouKot/SimDES.jl" title="View the repository on GitHub"><span class="docs-icon fa-brands"></span><span class="docs-label is-hidden-touch">GitHub</span></a><a class="docs-navbar-link" href="https://github.com/SouKot/SimDES.jl/blob/main/docs/src/quickstart.md" title="Edit source on GitHub"><span class="docs-icon fa-solid"></span></a><a class="docs-settings-button docs-navbar-link fa-solid fa-gear" id="documenter-settings-button" href="#" title="Settings"></a><a class="docs-article-toggle-button fa-solid fa-chevron-up" id="documenter-article-toggle-button" href="javascript:;" title="Collapse all docstrings"></a></div></header><article class="content" id="documenter-page"><h1 id="Quickstart"><a class="docs-heading-anchor" href="#Quickstart">Quickstart (5 Minutes)</a><a id="Quickstart-1"></a><a class="docs-heading-anchor-permalink" href="#Quickstart" title="Permalink"></a></h1><p>This walkthrough covers the four progressive modeling patterns in <code>SimDES.jl</code>: <strong>one-line queueing benchmarks</strong>, <strong>custom multi-station topologies with <code>SimTrace</code></strong>, <strong>event-by-event stepping</strong>, and <strong>multi-seed statistical replications</strong>.</p><hr/><h2 id="1.-One-Line-Analytical-Queueing-Benchmark"><a class="docs-heading-anchor" href="#1.-One-Line-Analytical-Queueing-Benchmark">1. One-Line Analytical Queueing Benchmark</a><a id="1.-One-Line-Analytical-Queueing-Benchmark-1"></a><a class="docs-heading-anchor-permalink" href="#1.-One-Line-Analytical-Queueing-Benchmark" title="Permalink"></a></h2><p>Built-in runners (<code>run_mm1!</code>, <code>run_mmc!</code>, <code>run_mm1k!</code>, <code>run_md1!</code>, <code>run_mg1!</code>) let you evaluate standard queues and cross-check Little&#39;s Law in three lines:</p><pre><code class="language-julia hljs">using SimCore, SimDES
+
+pipe = StatsPipeline(warmup = WARMUP_FIXED, warmup_n = 1_000)
+run_mm1!(2.0, 4.0; n_arrivals = 25_000, seed = 42, pipeline = pipe)
+sm = sim_summary(pipe)
+ok, err = check_littles_law(sm; tol = 0.05)
+
+println(&quot;Utilization ρ = &quot;, round(sm.utilization; digits = 3), &quot; (exact 0.500)&quot;)
+println(&quot;Mean sojourn W = &quot;, round(sm.W; digits = 3), &quot; (exact 0.500)&quot;)
+println(&quot;P95 sojourn W  = &quot;, round(sm.W_quantile; digits = 3))
+println(&quot;Little&#39;s Law holds: &quot;, ok, &quot; (rel err = &quot;, round(100 * err; digits = 2), &quot;%)&quot;)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">Utilization ρ = 0.502 (exact 0.500)
+Mean sojourn W = 0.503 (exact 0.500)
+P95 sojourn W  = 2.102
+Little&#39;s Law holds: true (rel err = 0.0%)</code></pre><hr/><h2 id="2.-Building-a-Multi-Station-Topology-and-Tracing-It"><a class="docs-heading-anchor" href="#2.-Building-a-Multi-Station-Topology-and-Tracing-It">2. Building a Multi-Station Topology &amp; Tracing It</a><a id="2.-Building-a-Multi-Station-Topology-and-Tracing-It-1"></a><a class="docs-heading-anchor-permalink" href="#2.-Building-a-Multi-Station-Topology-and-Tracing-It" title="Permalink"></a></h2><p>Every zone is configured declaratively via <code>ZoneConfig</code>, registered into a <code>SimWorld</code> with <code>build_world!</code>, and driven by a <code>FutureEventList</code> inside <code>sim_loop!</code>. Pass an opt-in <code>SimTrace()</code> whenever you want full time-series histories and 7-state Gantt intervals (passing <code>trace = nothing</code> incurs zero overhead):</p><pre><code class="language-julia hljs">using CairoMakie, Random
+
+world, fel = SimWorld(), FutureEventList()
+c1 = ZoneConfig(id = 1, num_servers = 1, capacity = 40,
+                service_dist = exponential_service(1.2),
+                arrival = PoissonArrival(0.8), routing = FixedRoute(2))
+c2 = ZoneConfig(id = 2, num_servers = 2, capacity = 30,
+                service_dist = erlang_service(2, 0.7),
+                routing = ProbRoute([(3, 0.85), (4, 0.15)]))
+c3 = ZoneConfig(id = 3, num_servers = 1, capacity = 20,
+                service_dist = deterministic_service(0.9), routing = ExitSystem())
+c4 = ZoneConfig(id = 4, num_servers = 1, capacity = 15,
+                service_dist = deterministic_service(1.6), routing = FixedRoute(2))
+configs = Dict(1 =&gt; c1, 2 =&gt; c2, 3 =&gt; c3, 4 =&gt; c4)
+build_world!(world, c1, c2, c3, c4)
+world.stats.warmup_complete = true
+for z in 1:4; world.zone_stats[z].warmup_complete = true; end
+
+rng = MersenneTwister(7)
+schedule!(fel, EntityArrival(new_entity_id!(world), 1, 0.0), 0.0)
+
+trace = SimTrace()
+sim_loop!(world, fel, configs, SimClock(Inf), rng; t_end = 150.0, trace = trace)
+
+names = Dict(1 =&gt; &quot;Infeed&quot;, 2 =&gt; &quot;Assembly (2x)&quot;, 3 =&gt; &quot;Shipping&quot;, 4 =&gt; &quot;Rework&quot;)
+fig = simplot(configs; world = world, names = names, title = &quot;4-Station Assembly &amp; Rework Loop&quot;)
+save(&quot;qs_simplot.png&quot;, fig)
+
+t_q, q2 = queue_series(trace, 2)
+println(&quot;Completed shipments = &quot;, world.zone_stats[3].total_departures,
+        &quot; | Assembly time-weighted Q̄ = &quot;, round(time_weighted_mean(t_q, q2; t_end = trace.t_end); digits = 2))</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">Completed shipments = 119 | Assembly time-weighted Q̄ = 0.84</code></pre><p><img src="../qs_simplot.png" alt="4-Station Assembly &amp; Rework Loop"/></p><hr/><h2 id="3.-Event-by-Event-Stepping-(step_sim!)"><a class="docs-heading-anchor" href="#3.-Event-by-Event-Stepping-(step_sim!)">3. Event-by-Event Stepping (<code>step_sim!</code>)</a><a id="3.-Event-by-Event-Stepping-(step_sim!)-1"></a><a class="docs-heading-anchor-permalink" href="#3.-Event-by-Event-Stepping-(step_sim!)" title="Permalink"></a></h2><p>When embedding <code>SimDES.jl</code> inside an interactive UI, reinforcement learning loop, or custom debugger, advance one event at a time via <code>step_sim!</code>:</p><pre><code class="language-julia hljs">w_step = SimWorld()
+fel_s  = FutureEventList()
+cfg_s  = ZoneConfig(id = 1, num_servers = 1, service_dist = deterministic_service(2.5), routing = ExitSystem())
+cfgs_s = Dict(1 =&gt; cfg_s)
+build_world!(w_step, cfg_s)
+
+for k in 1:3
+    schedule!(fel_s, EntityArrival(new_entity_id!(w_step), 1, Float64(k)), Float64(k))
+end
+
+rng_s = MersenneTwister(1)
+for i in 1:4
+    info = step_sim!(w_step, fel_s, cfgs_s, rng_s)
+    info === nothing &amp;&amp; break
+    println(&quot;Step $i | t = &quot;, round(info.t; digits = 2),
+            &quot; | event = &quot;, nameof(typeof(info.event)),
+            &quot; | queue = &quot;, get_zone(w_step, 1).queue_length)
+end</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">Step 1 | t = 1.0 | event = EntityArrival | queue = 0
+Step 2 | t = 2.0 | event = EntityArrival | queue = 1
+Step 3 | t = 3.0 | event = EntityArrival | queue = 2
+Step 4 | t = 3.5 | event = ProcessComplete | queue = 1</code></pre><hr/><h2 id="4.-Multi-Seed-Replications-and-95%-Student-t-Confidence-Intervals"><a class="docs-heading-anchor" href="#4.-Multi-Seed-Replications-and-95%-Student-t-Confidence-Intervals">4. Multi-Seed Replications &amp; 95% Student-<span>$t$</span> Confidence Intervals</a><a id="4.-Multi-Seed-Replications-and-95%-Student-t-Confidence-Intervals-1"></a><a class="docs-heading-anchor-permalink" href="#4.-Multi-Seed-Replications-and-95%-Student-t-Confidence-Intervals" title="Permalink"></a></h2><p>Because <code>SimWorld</code> holds zero global mutable state, <code>replicate_parallel</code> runs independent seeds concurrently across Julia threads and aggregates exact 95% Student-<span>$t$</span> confidence intervals:</p><pre><code class="language-julia hljs">rep_1srv = replicate_parallel(8; seed_offset = 100) do s
+    p = StatsPipeline(warmup = WARMUP_FIXED, warmup_n = 300)
+    run_mm1!(0.75, 1.0; n_arrivals = 3_000, seed = s, pipeline = p)
+    sim_summary(p)
+end
+
+rep_2srv = replicate_parallel(8; seed_offset = 200) do s
+    p = StatsPipeline(warmup = WARMUP_FIXED, warmup_n = 300)
+    run_mmc!(0.75, 1.0, 2; n_arrivals = 3_000, seed = s, pipeline = p)
+    sim_summary(p)
+end
+
+println(&quot;1 Server (M/M/1): W = &quot;, round(rep_1srv.W.mean; digits = 3),
+        &quot; ∈ [&quot;, round(rep_1srv.W.ci_lo; digits = 3), &quot;, &quot;, round(rep_1srv.W.ci_hi; digits = 3), &quot;]&quot;)
+println(&quot;2 Servers (M/M/2): W = &quot;, round(rep_2srv.W.mean; digits = 3),
+        &quot; ∈ [&quot;, round(rep_2srv.W.ci_lo; digits = 3), &quot;, &quot;, round(rep_2srv.W.ci_hi; digits = 3), &quot;]&quot;)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">1 Server (M/M/1): W = 3.704 ∈ [3.355, 4.054]
+2 Servers (M/M/2): W = 1.165 ∈ [1.135, 1.195]</code></pre><p>Next: explore <a href="../queueing_theory/#Queueing-Theory">Analytical Queueing Theory</a>, <a href="../manufacturing_and_flow/#Manufacturing-and-Flow">Manufacturing &amp; Flow Control</a>, or the full <a href="../makie_recipes/#Makie-Recipes">Makie Visualization Recipes</a> gallery.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../">« Home</a><a class="docs-footer-nextpage" href="../queueing_theory/">Queueing Theory Reference »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 30 December 2026 13:44">Wednesday 30 December 2026</span>. Using Julia version 1.13.6.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
