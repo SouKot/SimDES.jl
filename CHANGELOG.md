@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-30
+
+### Added
+- **Six New Standalone Examples & Upgraded 10-Recipe Gallery (`examples/05`, `07..12`):** Upgraded `05_makie_visualization.jl` to render all 10 Makie recipes and added self-verifying scripts covering 7-state bottlenecks/failures/changeovers/shifts (`07`), Combiner/Diverter/Separator cells (`08`), intralogistics path networks/3D racks/AGVs/operators (`09`), dynamic routing/`HookContext`/custom `dispatch!` (`10`), multi-seed replications & scenario comparison (`11`), and bit-exact Serial vs. Conservative PDES parity (`12`), plus an automated CI `examples-and-makie` job (`test/test_examples.jl`, `test/test_makie_ext.jl`).
+- **Live Executable Documentation With Embedded Makie Figures & Ecosystem Benchmarks (`docs/`, `README.md`):** Reorganized the Documenter manual with a 5-minute Quickstart, "How Do I…?" lookup table, dedicated Hooks & Custom Logic guide, Benchmarks & Ecosystem Comparison page (`SimDES.jl` vs. `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`), Examples Gallery, and strict live `@example` execution rendering 18 live `CairoMakie` figures directly across documentation pages (`checkdocs = :exports`, zero suppressed warnings).
+- **Expanded 10-Recipe `SimDESMakieExt` Suite (`ext/SimDESMakieExt.jl`):** Upgraded `simplot` (cycle-safe topological `:dag` layout with live utilization/bottleneck heat-coloring and curved feedback arcs), `plot_queue_history` (exact Riemann `time_weighted_mean`, right-continuous `:post` steps, `SimTrace` multi-zone & warmup markers), `plot_gantt` (all 7 SEMI E10 states + `t_range` window slicing), and `animate_sim` (`SimTrace` live flow replay), and added 6 new recipes: `plot_station_states` / `plot_bottlenecks`, `plot_replications`, `plot_scenario_comparison`, `plot_welch`, `plot_rack_heatmap` (`:occupancy` / `:sku` / `:dwell`, multi-deep faceting), `plot_path_network` (`1W`/`2W`/blocked aisles + dock yaw + live fleets/operators), and `plot_dashboard` (2×2 executive summary) across `:hermes_light`, `:hermes_dark`, and `:nord` themes.
+- **Opt-In `SimTrace` Recorder & Exact Time-Weighted Mean (`trace.jl`, `loop.jl`):** Added `SimTrace`, `init_trace!`, `record_trace_event!`, `finalize_trace!`, `queue_series`, `wip_series`, `zone_gantt_records`, and exact Riemann `time_weighted_mean` with zero overhead when `trace === nothing`, plus 100% export docstring coverage and expanded `SimDESMakieExt` visualization stubs.
+- **Declarative `output_entity_type` on `ZoneConfig` & Unified Template Transformation:** Added backwards-compatible `output_entity_type::String` to `ZoneConfig` (preserving 11-, 21-, and 23-argument positional constructors) and `_apply_entity_type_template!` across server completion (`dispatch.jl`), combiner merges (`combiner.jl`), and separator dismantle spawns (`separator.jl`), synchronizing `"entity_type"` / `"type"` attributes and applying `entity_type_templates` visuals and default attributes automatically.
+
 ## [v0.3.0] - 2026-12-23
 
 ### Added

@@ -11,6 +11,13 @@ distributions (`:exponential`, `:weibull`, `:lognormal`, `:gamma`, `:triangular`
 
 using Distributions: Gamma
 
+"""
+    sample_dist(d::FailureDistSpec, rng::AbstractRNG) -> Float64
+
+Draw a strictly positive duration sample (`>= 1e-9`) from a [`FailureDistSpec`](@ref)
+across `:constant`, `:exponential`, `:weibull`, `:lognormal`, `:gamma`, `:triangular`,
+`:uniform`, or `:normal` distributions.
+"""
 @inline function sample_dist(d::FailureDistSpec, rng::AbstractRNG)::Float64
     k = d.kind
     if k === :constant

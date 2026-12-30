@@ -146,6 +146,12 @@ end
 
 @inline _is_separator_zone(world::SimWorld, zid::Int)::Bool = _get_separator_state(world, zid) !== nothing
 
+"""
+    register_separator!(world::SimWorld, cfg::SeparatorConfig) -> SeparatorZoneState
+
+Register a [`SeparatorConfig`](@ref) (`:unpack`, `:dismantle`, or `:clone`) on `world`
+for `cfg.zone_id` and initialize its per-port discharge state.
+"""
 function register_separator!(world::SimWorld, cfg::SeparatorConfig)::SeparatorZoneState
     srt = _get_separator_runtime(world)
     sz = SeparatorZoneState(cfg)
@@ -410,7 +416,7 @@ function _separator_complete!(
                     cid = SimCore.new_entity_id!(world, e.station_id)
                     record_first_entry_time!(world.entry_times, cid, t)
                     entry.copy_attrs && _separator_copy_entity_attrs!(world, parent_id, cid, parent_id)
-                    !isempty(entry.entity_type) && SimCore.set_entity_attribute!(world, cid, "type", entry.entity_type)
+                    !isempty(entry.entity_type) && _apply_entity_type_template!(world, cid, entry.entity_type)
                     add_des_agent!(world, cid, DESAgent(t, e.station_id, parent_prio, t))
                     sz.created_by_transform += 1
                     sz.members_released += 1

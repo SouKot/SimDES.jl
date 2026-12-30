@@ -240,6 +240,12 @@ end
     return q.min_incoming_ps[] == typemax(Int64) && Base.isempty(q.buf)
 end
 
+"""
+    push_sync_event!(q::LockFreeMPSCQueue, sync_ev::CrossSubModelSyncEvent)
+
+Thread-safely enqueue a cross-partition [`CrossSubModelSyncEvent`](@ref) onto `q` and
+update its minimum incoming picosecond timestamp.
+"""
 @inline function push_sync_event!(q::LockFreeMPSCQueue, sync_ev::CrossSubModelSyncEvent)
     lock(q.lock)
     try
@@ -253,6 +259,12 @@ end
     return nothing
 end
 
+"""
+    drain_sync_events!(q::LockFreeMPSCQueue, target_world::SimWorld, target_fel::FutureEventList) -> Int
+
+Drain all pending incoming cross-partition events from `q` into `target_world` and
+`target_fel`, returning the count of drained events.
+"""
 @inline function drain_sync_events!(
     q::LockFreeMPSCQueue,
     target_world::SimWorld,

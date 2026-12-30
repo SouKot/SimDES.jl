@@ -88,6 +88,12 @@ end
 
 @inline _is_diverter_zone(world::SimWorld, zid::Int)::Bool = _get_diverter_state(world, zid) !== nothing
 
+"""
+    register_diverter!(world::SimWorld, cfg::DiverterConfig) -> DiverterZoneState
+
+Register a multi-branch [`DiverterConfig`](@ref) on `world` for `cfg.zone_id`, enabling
+declarative routing, switch delays, and blocked-branch policies.
+"""
 function register_diverter!(world::SimWorld, cfg::DiverterConfig)::DiverterZoneState
     drt = _get_diverter_runtime(world)
     dz = DiverterZoneState(cfg)

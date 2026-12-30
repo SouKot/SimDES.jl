@@ -1,21 +1,28 @@
 """
     SimDES
 
-Serial Discrete Event Simulation engine for Hermes.jl (Tier 1 — single-threaded).
+Discrete-Event Simulation engine in pure Julia for queueing networks, physical
+conveyors, manufacturing operations, intralogistics material handling, and
+deterministic multi-threaded Conservative PDES.
 
-Provides:
-- `FutureEventList` — typed wrapper around DataStructures.PriorityQueue with FEL-local cancel set
-- `ZoneConfig`      — static zone parameters (servers, capacity, service dist, routing)
-- `sim_loop!`       — main event loop with SimClock throttle and optional auto-warmup
-- `dispatch!`       — multiple-dispatch event handler (extensible)
-- DES primitive elements: M/M/1, M/M/c, M/M/1/K, M/G/1, M/D/1
-- Phase 2C: routing, priority queuing, NHPP, machine failures, fork-join
-- Sprint 2D: ArrivalProcess hierarchy, FailureModel hierarchy, FEL-local cancellation
-- Machine failure / repair event handlers
-- Welch-method warmup detection
+Key capabilities:
+- **Deterministic FEL & Execution Engines**: `FutureEventList` (`FlatBinaryMinHeap`,
+  `schedule_packed!`), `SerialDESEngine`, and multi-threaded `ConservativePDESEngine`
+  with bit-exact serial/PDES replay parity.
+- **Analytical Queueing Benchmarks**: `run_mm1!`, `run_mmc!`, `run_mm1k!`, `run_md1!`,
+  `run_mg1!`, `run_tandem!`, `run_jackson!`, `run_priority!`, `run_with_failures!`,
+  `run_nhpp!`, and `run_forkjoin!`.
+- **Physical Conveyors & Flow Control**: `:free_flow`, `:accumulating` (ZPA), and
+  `:indexing` conveyors, `BlockAtOutlet` backpressure, `CombinerRuntime`,
+  `SeparatorRuntime`, `DiverterRuntime`, and `DynamicPolicyRoute`.
+- **Manufacturing & Intralogistics**: `GeneralizedFailureModel`, sequence-dependent
+  `SetupPolicy`, `ShiftSchedule` calendars, Roser `compute_bottleneck_scores`,
+  `PathNetworkRuntime`, `ResourcePoolRuntime`, 3D `StorageRackRuntime`, and
+  `TransporterRuntime` (AGVs & manual driver-coupled fleets).
+- **Diagnostics & Visualization**: opt-in `SimTrace` recorder and 10 publication /
+  diagnostic Makie recipes via `SimDESMakieExt` (`CairoMakie`, `GLMakie`, `WGLMakie`).
 
-Design refs: §7.1–7.5 (FEL, events), §7.8 (SimClock), §7.11–7.12 (dispatch)
-Depends on: SimCore
+Depends on: [`SimCore`](https://github.com/SouKot/SimCore.jl).
 """
 module SimDES
 
@@ -46,6 +53,7 @@ include("resources.jl")
 include("storage_rack.jl")
 include("transporter.jl")
 include("dispatch.jl")
+include("trace.jl")
 include("warmup.jl")
 include("loop.jl")
 include("runners.jl")
@@ -124,8 +132,10 @@ export dispatch!, dispatch_packed!, apply_hook_commands!, enqueue_control_bindin
 # Warmup detector
 export WelchDetector, update!, warmup_complete
 
-# Main loop & stepping
+# Main loop, stepping & opt-in trace recording
 export sim_loop!, step_sim!
+export SimTrace, init_trace!, record_trace_event!, finalize_trace!,
+       queue_series, wip_series, zone_gantt_records, time_weighted_mean
 
 # Statistics summary
 export sim_summary
@@ -149,11 +159,148 @@ export PDESWorkerSlot, PersistentPDESWorkerPool, get_pdes_worker_pool
 export set_wire_delay!, get_wire_delay, step_des_engine_until!, sync_submodel_worlds_to_master!, consolidate_to_serial_fel!
 
 # ── Visualization extension hooks (implemented in SimDESMakieExt) ─────────────
+
+"""
+    simplot(configs; world=nothing, layout=:dag, names=Dict(), resolution=(960, 480),
+            title="Discrete-Event Network Schematic", theme=:hermes_light) -> Figure
+
+Render a 2D process network schematic of discrete-event zones (implemented by `SimDESMakieExt`
+when any Makie backend such as `CairoMakie`, `GLMakie`, or `WGLMakie` is loaded).
+
+Supports layered topological `:dag` layout (plus `:horizontal` and `:grid`), role-colored
+station cards (`Source`, `Queue`, `Server`, `Conveyor`, `Combiner`, `Separator`, `Diverter`,
+`Rack`, `Sink`), edge routing annotations, and optional live utilization heat-coloring when
+`world::SimWorld` is provided.
+"""
 function simplot end
-function animate_sim end
+
+"""
+    plot_station_states(world::SimWorld; zone_ids=Int[], names=Dict(), sort_by=:bottleneck,
+                        show_scores=true, resolution=(920, 460),
+                        title="Station 7-State Residency & Bottlenecks",
+                        theme=:hermes_light) -> Figure
+
+Render a 7-state SEMI E10 horizontal stacked bar chart (`Working`, `Setup`,
+`Waiting Resource`, `Starved`, `Blocked`, `Failed`, `Off-Shift`) across all stations in
+`world`, annotated with Roser-Nakano-Tanaka active-period bottleneck scores (implemented by
+`SimDESMakieExt`).
+"""
+function plot_station_states end
+
+"""
+    plot_bottlenecks(world::SimWorld; kwargs...) -> Figure
+
+Alias for [`plot_station_states`](@ref) sorted by Roser active-period bottleneck score.
+"""
+function plot_bottlenecks end
+
+"""
+    plot_queue_history(trace::SimTrace; zone_ids=Int[], names=Dict(), show_wip=false,
+                       after_warmup=false, theory_mean=nothing, resolution=(880, 420),
+                       title="Queue Occupancy Q(t)", theme=:hermes_light) -> Figure
+    plot_queue_history(times, queue_lengths; t_end=last(times), theory_mean=nothing,
+                       title="Queue Occupancy Q(t)", resolution=(850, 400),
+                       label="Q(t)", theme=:hermes_light) -> Figure
+
+Render a discrete step-chart of queue occupancy `Q(t)` (or total WIP `N(t)`) over simulated
+time with an exact Riemann time-weighted mean line and optional analytical theory reference
+(implemented by `SimDESMakieExt`).
+"""
 function plot_queue_history end
+
+"""
+    plot_gantt(trace::SimTrace; zone_ids=Int[], names=Dict(), t_range=nothing,
+               title="Station 7-State Timeline (Gantt)", resolution=(940, 440),
+               theme=:hermes_light) -> Figure
+    plot_gantt(records::AbstractVector{<:NamedTuple}; kwargs...) -> Figure
+
+Render a Gantt timeline of station operational states across all 7 SEMI E10 states
+(`:working`/`:busy`, `:setup`, `:waiting_resource`, `:starved`/`:idle`, `:blocked`,
+`:failed`, `:off_shift`, `:paused`) directly from a [`SimTrace`](@ref) or manual interval
+records (implemented by `SimDESMakieExt`).
+"""
 function plot_gantt end
 
-export simplot, animate_sim, plot_queue_history, plot_gantt
+"""
+    plot_replications(rep::NamedTuple; metrics=nothing, theory=Dict(),
+                      title="Multi-Seed Replication Summary (95% CI)",
+                      resolution=(920, 420), theme=:hermes_light) -> Figure
+
+Plot mean ± 95% Student-t confidence intervals from `SimCore.replicate` or
+`SimCore.replicate_parallel`, with optional analytical reference markers (implemented by
+`SimDESMakieExt`).
+"""
+function plot_replications end
+
+"""
+    plot_scenario_comparison(scenarios::AbstractVector{<:Pair{<:AbstractString,<:NamedTuple}};
+                             metric::Symbol=:W, ylabel=string(metric),
+                             title="Scenario Comparison (95% CI)",
+                             resolution=(860, 420), theme=:hermes_light) -> Figure
+
+Compare a chosen KPI across multiple replicated system scenarios side-by-side with exact
+95% Student-t confidence intervals (implemented by `SimDESMakieExt`).
+"""
+function plot_scenario_comparison end
+
+"""
+    plot_welch(traces; window::Int=5, warmup_index=nothing,
+               title="Welch Warmup Diagnostic", xlabel="Observation Index",
+               ylabel="Metric", resolution=(880, 420), theme=:hermes_light) -> Figure
+
+Render a Welch moving-average warm-up diagnostic chart overlaying per-replication curves,
+the smoothed ensemble average, and an optional steady-state cutoff marker (implemented by
+`SimDESMakieExt`).
+"""
+function plot_welch end
+
+"""
+    plot_rack_heatmap(rack::StorageRackRuntime; mode::Symbol=:occupancy,
+                      title="Storage Rack Utilization Heatmap",
+                      resolution=(900, 460), theme=:hermes_light) -> Figure
+
+Render a 2D `Bay × Level` heatmap (faceted across `Depth` when multi-deep) of a
+[`StorageRackRuntime`](@ref), colored by `:occupancy`, `:sku`, or `:dwell` (implemented by
+`SimDESMakieExt`).
+"""
+function plot_rack_heatmap end
+
+"""
+    plot_path_network(net::PathNetworkRuntime; fleet=nothing, pools=nothing,
+                      show_labels=true, title="Material Handling Path Network",
+                      resolution=(920, 560), theme=:hermes_light) -> Figure
+
+Render a 2D spatial guidepath graph distinguishing one-way (`1W`) and two-way (`2W`) edges,
+highlighting blocked nodes/edges, drawing dock orientation ticks, and overlaying live
+transporter (`fleet`) and walking operator (`pools`) positions (implemented by `SimDESMakieExt`).
+"""
+function plot_path_network end
+
+"""
+    plot_dashboard(world::SimWorld, configs; trace=nothing, names=Dict(),
+                   title="SimDES Simulation Dashboard", resolution=(1320, 820),
+                   theme=:hermes_light) -> Figure
+
+Render a one-line 2×2 executive summary figure combining utilization-colored `simplot`,
+7-state `plot_station_states`, `plot_queue_history` (or KPI scorecard), and `plot_gantt`
+(implemented by `SimDESMakieExt`).
+"""
+function plot_dashboard end
+
+"""
+    animate_sim(trajectory_snapshots::AbstractVector{<:NamedTuple}; resolution=(800, 500),
+                theme=:hermes_light) -> (Figure, Observable)
+    animate_sim(trace::SimTrace, configs; names=Dict(), resolution=(920, 460),
+                theme=:hermes_light) -> (Figure, Observable)
+
+Create an `Observable`-backed Makie animation canvas for replaying entity trajectories
+interactively in `GLMakie` or recording to GIF/MP4 in `CairoMakie` (implemented by
+`SimDESMakieExt`).
+"""
+function animate_sim end
+
+export simplot, plot_station_states, plot_bottlenecks, plot_queue_history, plot_gantt,
+       plot_replications, plot_scenario_comparison, plot_welch,
+       plot_rack_heatmap, plot_path_network, plot_dashboard, animate_sim
 
 end

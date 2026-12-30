@@ -24,6 +24,14 @@ mutable struct RackSlot
     reserved_by :: UInt64
 end
 
+"""
+    StorageRackConfig(; zone_id, bays=4, levels=3, depth=1, depth_mode=:single_deep,
+                      putaway_policy=:first_open, retrieval_policy=:fifo,
+                      sku_zone_map=Dict(), min_dwell_sec=0.0, ...)
+
+Immutable 3D warehouse rack configuration (`bays × levels × depth`) with putaway/retrieval
+policies, lift/reach timings, and optional ABC `sku_zone_map` slotting.
+"""
 struct StorageRackConfig
     zone_id                  :: Int
     bays                     :: Int
@@ -94,6 +102,12 @@ function StorageRackConfig(;
     )
 end
 
+"""
+    StorageRackRuntime
+
+Mutable runtime state of an addressable 3D storage rack registered via
+[`register_storage_rack!`](@ref), tracking slot occupancy, SKU tags, dwell times, and FIFO order.
+"""
 mutable struct StorageRackRuntime
     cfg             :: StorageRackConfig
     slots           :: Vector{RackSlot}
@@ -126,6 +140,12 @@ end
     return get(ext.racks_by_zone, zone_id, nothing)
 end
 
+"""
+    register_storage_rack!(world::SimWorld, cfg::StorageRackConfig) -> StorageRackRuntime
+
+Register a [`StorageRackRuntime`](@ref) for `cfg.zone_id` on `world` and allocate all
+`bays * levels * depth` [`RackSlot`](@ref) records.
+"""
 function register_storage_rack!(world::SimWorld, cfg::StorageRackConfig)::StorageRackRuntime
     ext = _get_storage_rack_ext(world)
     slots = RackSlot[]
@@ -154,15 +174,43 @@ end
     return ((bay - 1) * cfg.levels + (level - 1)) * cfg.depth + depth
 end
 
+"""
+    rack_slot_at(sr::StorageRackRuntime, bay::Int, level::Int, depth::Int = 1) -> Union{Nothing, RackSlot}
+
+Return the [`RackSlot`](@ref) at `(bay, level, depth)` (1-based), or `nothing` if out of bounds.
+"""
 @inline function rack_slot_at(sr::StorageRackRuntime, bay::Int, level::Int, depth::Int = 1)::Union{Nothing, RackSlot}
     cfg = sr.cfg
     (1 <= bay <= cfg.bays && 1 <= level <= cfg.levels && 1 <= depth <= cfg.depth) || return nothing
     return @inbounds sr.slots[_rack_slot_idx(cfg, bay, level, depth)]
 end
 
+"""
+    rack_capacity(sr::StorageRackRuntime) -> Int
+
+Total number of storage slots (`bays * levels * depth`) in rack `sr`.
+"""
 @inline rack_capacity(sr::StorageRackRuntime)::Int = length(sr.slots)
+
+"""
+    rack_occupancy(sr::StorageRackRuntime) -> Int
+
+Current number of occupied slots in rack `sr`.
+"""
 @inline rack_occupancy(sr::StorageRackRuntime)::Int = sr.occupied_count
+
+"""
+    rack_open_count(sr::StorageRackRuntime) -> Int
+
+Current number of free storage slots available in rack `sr`.
+"""
 @inline rack_open_count(sr::StorageRackRuntime)::Int = max(0, length(sr.slots) - sr.occupied_count)
+
+"""
+    rack_has_open_slot(sr::StorageRackRuntime) -> Bool
+
+Return `true` if rack `sr` has at least one unoccupied slot.
+"""
 @inline rack_has_open_slot(sr::StorageRackRuntime)::Bool = sr.occupied_count < length(sr.slots)
 
 """

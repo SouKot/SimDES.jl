@@ -1,9 +1,16 @@
-# API Reference
+# [API Reference](@id API-Reference)
+
+Every exported symbol defined in `SimDES.jl` is grouped below by subsystem. Re-exported statistics and warm-up symbols (`sim_summary`, `WelchDetector`, `update!`, `warmup_complete`) are documented in the [`SimCore.jl` API Reference](https://SouKot.github.io/SimCore.jl/dev/api/).
+
+## Module Overview
+
+```@docs
+SimDES
+```
 
 ## Simulation World & Future Event List
 
 ```@docs
-SimWorld
 FutureEventList
 FlatBinaryMinHeap
 HeapNode
@@ -19,13 +26,28 @@ cancel!
 
 ---
 
-## Zone Configuration & Routing
+## Zone Configuration, Arrivals & Routing
 
 ```@docs
 ZoneConfig
+ServiceDist
+exponential_service
+deterministic_service
+erlang_service
+build_world!
+QueueDiscipline
+ArrivalProcess
+NoArrival
+PoissonArrival
+NHPPArrival
+ArrivalRateSchedule
+rate_at
+next_nhpp_arrival
+ForkJoinConfig
 RoutingPolicy
-FixedRoute
+ExitSystem
 BlockAtOutlet
+FixedRoute
 ProbRoute
 ShortestQueueRoute
 RoundRobinRoute
@@ -36,21 +58,28 @@ SequencePatternRoute
 AttributeRuleSpec
 AttributeRuleRoute
 PriorityBandRoute
-ExitSystem
-ArrivalProcess
-PoissonArrival
-NHPPArrival
-NoArrival
+sample_destination
 ```
 
 ---
 
-## Simulation Runners & Loop
+## Simulation Loop, Tracing & Analytical Runners
 
 ```@docs
 sim_loop!
 step_sim!
+dispatch!
+dispatch_packed!
 apply_hook_commands!
+enqueue_control_bindings!
+SimTrace
+init_trace!
+record_trace_event!
+finalize_trace!
+queue_series
+wip_series
+zone_gantt_records
+time_weighted_mean
 run_mm1!
 run_mmc!
 run_mm1k!
@@ -69,9 +98,13 @@ run_forkjoin!
 ## Reliability, Changeovers, Shifts & Flow Transformation
 
 ```@docs
+FailureModel
+NoFailure
+BernoulliFailure
 FailureDistSpec
 FailureProfile
 GeneralizedFailureModel
+sample_dist
 SetupPolicy
 evaluate_setup_duration
 init_failure_clocks!
@@ -88,14 +121,16 @@ DismantleEntry
 SeparatorConfig
 SeparatorZoneState
 SeparatorRuntime
+register_separator!
 DiverterConfig
 DiverterZoneState
 DiverterRuntime
+register_diverter!
 ```
 
 ---
 
-## Path Networks, Resources, Racks & Transporters
+## Path Networks, Shared Labor, 3D Racks & Transporters
 
 ```@docs
 PathNode
@@ -103,21 +138,50 @@ PathEdge
 ControlAreaState
 PathNetworkRuntime
 register_path_network!
+get_path_network
 rebuild_shortest_paths!
 compute_path!
 shortest_path_distance
 set_edge_blocked!
 set_node_blocked!
+try_claim_node!
+release_node!
+try_claim_area!
+release_area!
 detect_deadlock_cycle
 ResourceRequirement
+ResourceUnitState
+ResourcePoolConfig
+ResourcePoolRuntime
+register_resource_pool!
+get_resource_pool_runtime
+register_station_resource_requirements!
 request_resource!
 release_resource_units!
+resource_pool_state_percentages
 RackSlot
+StorageRackConfig
+StorageRackRuntime
+register_storage_rack!
+rack_slot_at
+rack_capacity
+rack_occupancy
+rack_open_count
+rack_has_open_slot
 rack_slot_world_pos
 select_putaway_slot
 select_retrieve_slot
 WireTransportBinding
+TransporterVehicle
+TransportJob
+TransporterConfig
+TransporterRuntime
+register_transporter!
+get_transporter_runtime
+register_station_dock!
+register_wire_transport!
 submit_wire_transport!
+transporter_state_percentages
 ```
 
 ---
@@ -157,11 +221,19 @@ get_pdes_worker_pool
 
 ---
 
-## Visualization Recipes (Extension)
+## Makie Visualization Recipes (`SimDESMakieExt`)
 
 ```@docs
 simplot
+plot_station_states
+plot_bottlenecks
 plot_queue_history
 plot_gantt
+plot_replications
+plot_scenario_comparison
+plot_welch
+plot_rack_heatmap
+plot_path_network
+plot_dashboard
 animate_sim
 ```

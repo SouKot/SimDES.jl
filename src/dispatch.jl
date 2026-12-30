@@ -388,6 +388,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             record_departure!(world.stats, wait_time, zone_sojourn)
             _record_departure_optional!(pipeline, wait_time, zone_sojourn)
             _record_zone_departure!(world, e.station_id, wait_time, zone_sojourn)
+            !isempty(cfg.output_entity_type) && _apply_entity_type_template!(world, e.entity_id, cfg.output_entity_type)
             route_outcome = if dz_div !== nothing
                 _diverter_record_exit!(dz_div, e.entity_id, div_choice, div_overflow)
                 if div_choice === nothing || div_choice <= 0
@@ -1199,6 +1200,39 @@ end
     dz = _get_diverter_state(world, uzid)
     dz !== nothing && (haskey(dz.zone_to_port, dest_id) || dz.config.overflow_zone_id == dest_id) && return true
     return false
+end
+
+@inline function _dominant_station_state(world::SimWorld, zone::ZoneState, zone_id::Int)::SimCore.StationState
+    nom = max(1, zone.nominal_servers)
+    scheduled_cap = if zone.off_shift && !zone.off_shift_pending
+        0
+    elseif zone.off_shift_pending
+        clamp(zone.busy_servers, 0, nom)
+    else
+        clamp(round(Int, nom * zone.shift_capacity_scale), 0, nom)
+    end
+    off_slots = max(0, nom - scheduled_cap)
+    off_slots >= nom && return SimCore.STATE_OFF_SHIFT
+    up_cap = min(scheduled_cap, zone.num_servers)
+    zone.is_paused && up_cap > 0 && return SimCore.STATE_PAUSED
+    fail_slots = max(0, scheduled_cap - up_cap)
+    fail_slots > 0 && return SimCore.STATE_FAILED
+
+    setup_slots = clamp(length(zone.in_setup), 0, up_cap)
+    rem_up = up_cap - setup_slots
+    n_blocked_items = zone.is_conveyor ?
+        (_belt_halted(world, zone_id) ? min(zone.busy_servers, rem_up) : 0) :
+        length(zone.parked)
+    blocked_slots = clamp(n_blocked_items, 0, rem_up)
+    blocked_slots > 0 && return SimCore.STATE_BLOCKED
+    setup_slots > 0 && return SimCore.STATE_SETUP
+    rem_up -= blocked_slots
+    wait_res_slots = clamp(length(zone.waiting_resource), 0, rem_up)
+    rem_up -= wait_res_slots
+    work_slots = clamp(zone.busy_servers - setup_slots - blocked_slots - wait_res_slots, 0, rem_up)
+    work_slots > 0 && return SimCore.STATE_WORKING
+    wait_res_slots > 0 && return SimCore.STATE_WAITING_RESOURCE
+    return SimCore.STATE_STARVED
 end
 
 """

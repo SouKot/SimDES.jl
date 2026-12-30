@@ -49,6 +49,12 @@ mutable struct TransporterResidency
 end
 TransporterResidency() = TransporterResidency(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
+"""
+    TransporterVehicle
+
+Mutable runtime state of one AGV, forklift, or tugger inside a [`TransporterRuntime`](@ref),
+tracking spatial position, cargo, battery state-of-charge, driver lease, distance, and 8-state residency.
+"""
 mutable struct TransporterVehicle
     vehicle_idx       :: Int
     vehicle_uid       :: UInt64
@@ -80,6 +86,11 @@ mutable struct TransporterVehicle
     residency         :: TransporterResidency
 end
 
+"""
+    TransportJob
+
+Active or queued pickup-and-delivery mission assigned to a [`TransporterVehicle`](@ref).
+"""
 mutable struct TransportJob
     job_id               :: UInt64
     entity_id            :: UInt64
@@ -93,6 +104,14 @@ mutable struct TransportJob
     stage                :: Symbol   # :queued | :awaiting_driver | :to_pickup | :loading | :to_dropoff | :unloading | :blocked_at_dropoff | :done
 end
 
+"""
+    TransporterConfig(; id, path_network_id, operation_mode=:automatic, vehicle_archetype=:agv,
+                      fleet_size=1, capacity=1, empty_speed_mps=1.8, loaded_speed_mps=1.4,
+                      battery_enabled=false, ...)
+
+Immutable configuration for an autonomous (`:automatic`) or operator-driven (`:manual`)
+material-handling fleet registered via [`register_transporter!`](@ref).
+"""
 struct TransporterConfig
     id                           :: Symbol
     name                         :: String
@@ -174,6 +193,12 @@ function TransporterConfig(;
     )
 end
 
+"""
+    TransporterRuntime
+
+Live runtime manager for a material-handling fleet (`:agv`, `:forklift`, `:tugger`) bound
+to a [`PathNetworkRuntime`](@ref) and optional driver [`ResourcePoolRuntime`](@ref).
+"""
 mutable struct TransporterRuntime
     fleet_idx                    :: Int
     id                           :: Symbol
@@ -238,6 +263,11 @@ TransporterExtension() = TransporterExtension(
     end
 end
 
+"""
+    get_transporter_runtime(world::SimWorld, fleet_id) -> Union{Nothing, TransporterRuntime}
+
+Retrieve a registered [`TransporterRuntime`](@ref) fleet by `fleet_id`, or `nothing`.
+"""
 @inline function get_transporter_runtime(world::SimWorld, fleet_id::Union{Symbol, AbstractString})::Union{Nothing, TransporterRuntime}
     ext = SimCore.get_extension(world, TransporterExtension)
     ext === nothing && return nothing
@@ -278,6 +308,13 @@ function update_vehicle_residency!(v::TransporterVehicle, t::Float64)
     return v.residency
 end
 
+"""
+    transporter_state_percentages(fleet::TransporterRuntime, t::Float64) -> NamedTuple
+
+Flush vehicle residency accumulators to `t` and return fleet-average percentages across
+`loaded_pct`, `empty_pct`, `loading_pct`, `charging_pct`, `waiting_driver_pct`,
+`idle_pct`, and `off_shift_pct`.
+"""
 function transporter_state_percentages(fleet::TransporterRuntime, t::Float64)
     idle = 0.0; wdrv = 0.0; emp = 0.0; ld = 0.0; trl = 0.0; unl = 0.0; chg = 0.0; off = 0.0
     for v in fleet.vehicles
@@ -306,6 +343,12 @@ function transporter_state_percentages(fleet::TransporterRuntime, t::Float64)
     )
 end
 
+"""
+    register_station_dock!(world::SimWorld, zone_id::Int, net_id, node_idx::Int; dock_role=:both)
+
+Bind station `zone_id` to path node index `node_idx` on path network `net_id` for pickup
+(`:pickup`), dropoff (`:dropoff`), or bidirectional (`:both`) vehicle/operator access.
+"""
 function register_station_dock!(
     world::SimWorld,
     zone_id::Int,
@@ -321,12 +364,24 @@ function register_station_dock!(
     return nothing
 end
 
+"""
+    register_wire_transport!(world::SimWorld, binding::WireTransportBinding) -> WireTransportBinding
+
+Bind a [`WireTransportBinding`](@ref) so items flowing from `binding.src_zone_id` to
+`binding.dst_zone_id` automatically dispatch pickup/delivery jobs to `binding.fleet_id`.
+"""
 function register_wire_transport!(world::SimWorld, binding::WireTransportBinding)
     ext = _get_transporter_ext(world)
     ext.wire_transports[(binding.src_zone_id, binding.dst_zone_id)] = binding
     return binding
 end
 
+"""
+    register_transporter!(world::SimWorld, cfg::TransporterConfig) -> TransporterRuntime
+
+Create and register a [`TransporterRuntime`](@ref) fleet on `world`, spawning
+`cfg.fleet_size` vehicles at `cfg.home_node_id` on `cfg.path_network_id`.
+"""
 function register_transporter!(world::SimWorld, cfg::TransporterConfig)::TransporterRuntime
     ext = _get_transporter_ext(world)
     net = get_path_network(world, cfg.path_network_id)

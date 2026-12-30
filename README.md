@@ -55,6 +55,22 @@ println("Mean System Wait W: ", round(summary.W; digits=3))
 
 ---
 
+## Performance & Ecosystem Comparison
+
+Because `SimDES.jl` packs events into 48-byte `isbitstype` structs inside a contiguous `FlatBinaryMinHeap` (rather than allocating per-entity coroutines or closures) and ships industrial primitives, output analysis, and Makie recipes out of the box, it outperforms general-purpose coroutine/callback DES packages by orders of magnitude while eliminating boilerplate:
+
+| Benchmark / Capability | `SimDES.jl` + `SimCore.jl` | `ConcurrentSim.jl v1.5.2` | `DiscreteEvents.jl v0.3.5` | `SimPy 4.1.2` (Python) |
+| :--- | :--- | :--- | :--- | :--- |
+| **$M/M/1$ (`~2.0M` events)** | **`13.79M ev/s`** (`0.145 s`, **`3.47 MiB`**) | `0.28M ev/s` (`48.7×` slower, `12.0 GiB`) | `0.94M ev/s` (`14.6×` slower, `2.07 GiB`) | `0.47M ev/s` (`29.4×` slower) |
+| **64-Zone Plant (`3.82M` ev, 8T PDES)** | **`29.80M ev/s`** (`0.128 s`, **bit-exact `1T==8T`**) | `0.28M ev/s` (`107.4×` slower, 1T only) | Single-clock / experimental | Single-threaded |
+| **Conveyors, Failures, Setups, Shifts, Racks, AGVs** | **Built-in & verified** | DIY (`Resource` / `Store`) | DIY (`event!` callbacks) | DIY (`Resource` / `Container`) |
+| **Output Analysis & 10 Makie Recipes** | **Built-in** (`StatsPipeline`, Welch, 95% Student-$t$ CIs, `SimDESMakieExt`) | DIY | DIY | DIY |
+| **Imperative `@yield` Coroutines / License** | Zone-graph + hooks · **AGPLv3** *(OEM option)* | **Best-in-class Julia** · MIT | `Channel` tasks · MIT | **Best-in-class Python** · MIT |
+
+*Measured on Intel Core i9-12900KF, Julia 1.13.0, median of 3 runs post-JIT. See the [Benchmarks & Ecosystem Comparison](https://SouKot.github.io/SimDES.jl/dev/benchmarks_and_comparison/) guide for full methodology and local reproduction commands.*
+
+---
+
 ## Core Capabilities
 
 1. **Analytically Verified Queueing Models**:
@@ -78,8 +94,8 @@ println("Mean System Wait W: ", round(summary.W; digits=3))
    - **Reliability, Changeovers & Shifts**: Multi-mode `GeneralizedFailureModel` (`:operating_time`, `:calendar_time`, `:cycle_count` clocks across 8 distributions), declarative `SetupPolicy` changeover matrices, sparse `ShiftSchedule` calendars, 7-state residency + Roser active-period `compute_bottleneck_scores`, and `BlockAtOutlet` dead-end backpressure.
    - **Flow Control & Routing**: `CombinerRuntime` (`:pack`, `:join`, `:batch`), `SeparatorRuntime` (`:unpack`, `:dismantle`, `:clone`), `DiverterRuntime` with 8 declarative routing strategies (`LowestUtilizationRoute`, `MostFreeCapacityRoute`, `SequencePatternRoute`, `AttributeRuleRoute`, `PriorityBandRoute`, etc.).
    - **Material Handling & Shared Labor**: Multi-network `PathNetworkRuntime` (Dijkstra + runtime A* rerouting, `ControlAreaState`, `detect_deadlock_cycle`), standalone `ResourcePoolRuntime` (stationary & walking operators), 3D `StorageRackRuntime` (`bay × level × depth`), and `TransporterRuntime` (`:automatic` AGVs and `:manual` driver-coupled forklifts/tuggers).
-5. **Optional Makie Extension (`SimDESMakieExt`)**:
-   Loads automatically with `CairoMakie` or `GLMakie` with zero graphics overhead in headless usage:
+5. **Opt-In `SimTrace` & 10-Recipe Makie Extension (`SimDESMakieExt`)**:
+   Attach `trace = SimTrace()` to `sim_loop!` / `step_sim!` (zero overhead when `trace === nothing`) and load `CairoMakie` or `GLMakie` for 10 publication & diagnostic recipes (`simplot`, `plot_station_states` / `plot_bottlenecks`, `plot_queue_history`, `plot_gantt`, `plot_replications`, `plot_scenario_comparison`, `plot_welch`, `plot_rack_heatmap`, `plot_path_network`, `plot_dashboard`, `animate_sim`) across `:hermes_light`, `:hermes_dark`, and `:nord` themes:
 
    ```julia
    using SimDES, CairoMakie
@@ -99,12 +115,13 @@ using SimDES, SimCore, Random
 
 world   = SimWorld()
 fel     = FutureEventList()
-cfg     = ZoneConfig(id=1, arrival_rate=1.5, num_servers=1)
+cfg     = ZoneConfig(id = 1, arrival = PoissonArrival(1.5), num_servers = 1,
+                     service_dist = exponential_service(2.0))
 configs = Dict(1 => cfg)
 build_world!(world, cfg)
 rng     = MersenneTwister(42)
 
-schedule!(fel, EntityArrival(UInt64(1), 1, 1.0), 1.0)
+schedule!(fel, EntityArrival(new_entity_id!(world), 1, 1.0), 1.0)
 step_info = step_sim!(world, fel, configs, rng)
 println("Processed $(typeof(step_info.event)) at simulated time t = $(step_info.t)")
 ```
@@ -122,7 +139,7 @@ pause!(clock)             # Pause simulation clock
 
 ### Example Scripts
 
-Six standalone scripts in [`examples/`](examples/) demonstrate analytical audits, conveyors, and GLMakie UIs:
+Twelve standalone, self-verifying scripts in [`examples/`](examples/) cover queueing theory, conveyors, manufacturing operations, intralogistics, PDES, and all 10 Makie recipes:
 
 | Script | Scope |
 | :--- | :--- |
@@ -130,11 +147,18 @@ Six standalone scripts in [`examples/`](examples/) demonstrate analytical audits
 | [`02_jackson_open_network.jl`](examples/02_jackson_open_network.jl) | 3-station open Jackson network with feedback routing. |
 | [`03_conveyor_accumulation.jl`](examples/03_conveyor_accumulation.jl) | Zero-Pressure Accumulation conveyor under bottleneck. |
 | [`04_nhpp_call_center.jl`](examples/04_nhpp_call_center.jl) | Time-varying arrivals via Lewis–Shedler thinning. |
-| [`05_makie_visualization.jl`](examples/05_makie_visualization.jl) | Network schematic, queue chart, Gantt timeline, and animation. |
+| [`05_makie_visualization.jl`](examples/05_makie_visualization.jl) | Full 10-recipe Makie gallery (11 figures saved headlessly). |
 | [`06_interactive_conveyor_makie.jl`](examples/06_interactive_conveyor_makie.jl) | Interactive GLMakie GUI (or `--gif` headless export). |
+| [`07_bottlenecks_failures_changeovers_shifts.jl`](examples/07_bottlenecks_failures_changeovers_shifts.jl) | 7-state SEMI E10 bottlenecks, Weibull wear, SKU changeovers & shifts. |
+| [`08_combiner_diverter_separator_cell.jl`](examples/08_combiner_diverter_separator_cell.jl) | Palletizing (`Combiner`), attribute routing (`Diverter`) & unpacking (`Separator`). |
+| [`09_warehouse_racks_paths_agv_operators.jl`](examples/09_warehouse_racks_paths_agv_operators.jl) | Path networks (A* detour), ABC 3D racks, battery AGVs & manual forklifts. |
+| [`10_custom_hooks_and_dynamic_routing.jl`](examples/10_custom_hooks_and_dynamic_routing.jl) | `DynamicPolicyRoute`, `HookContext` commands & custom `dispatch!`. |
+| [`11_replications_warmup_and_scenarios.jl`](examples/11_replications_warmup_and_scenarios.jl) | Multi-threaded replications & 95% Student-$t$ scenario comparison. |
+| [`12_conservative_pdes_and_scaling.jl`](examples/12_conservative_pdes_and_scaling.jl) | Bit-exact `SerialDESEngine` vs. 2-partition `ConservativePDESEngine` parity. |
 
 ```bash
 julia --project=. examples/01_mm1_analytical_audit.jl
+julia --project=. examples/07_bottlenecks_failures_changeovers_shifts.jl
 julia --project=. examples/06_interactive_conveyor_makie.jl --gif
 ```
 
@@ -159,7 +183,7 @@ julia --project=. examples/06_interactive_conveyor_makie.jl --gif
 
 ## Development Status, AI Disclosure & License
 
-`SimDES.jl` is currently in pre-`v1.0` development (`v0.3.0`). Core queueing primitives, event dispatch, manufacturing flow control, and PDES parity are verified against closed-form formulas and analytical invariants in [`test/runtests.jl`](test/runtests.jl); high-level builder APIs may still evolve before `v1.0`.
+`SimDES.jl` is currently in pre-`v1.0` development (`v0.4.0`). Core queueing primitives, event dispatch, manufacturing flow control, intralogistics, `SimTrace`, `SimDESMakieExt`, and PDES parity are verified against closed-form formulas and analytical invariants in [`test/runtests.jl`](test/runtests.jl); high-level builder APIs may still evolve before `v1.0`.
 
 Portions of this codebase were developed with AI pair-programming assistance under human engineering review and analytical test verification.
 

@@ -60,6 +60,12 @@ mutable struct ResourceUnitResidency
 end
 ResourceUnitResidency() = ResourceUnitResidency(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
+"""
+    ResourceUnitState
+
+Mutable runtime state of an individual operator or tool unit inside a [`ResourcePoolRuntime`](@ref),
+tracking skills, spatial location on a path network, active lease, distance walked, and 6-state residency.
+"""
 mutable struct ResourceUnitState
     unit_idx               :: Int
     unit_id                :: String
@@ -103,6 +109,15 @@ mutable struct ResourceRequest
     arrived_units   :: Int
 end
 
+"""
+    ResourcePoolConfig(; id, name="", capacity=1, skills=Symbol[], selection_rule=:nearest_idle,
+                       preemption_policy=:no_preempt, home_behavior=:return_home,
+                       shift_schedule_id=Symbol(""), path_network_id=Symbol(""),
+                       home_node_id="", walk_speed_mps=1.4, base_pos=(0.0,0.0,0.0))
+
+Immutable specification for a shared stationary or walking labor/tool pool registered via
+[`register_resource_pool!`](@ref).
+"""
 struct ResourcePoolConfig
     id                :: Symbol
     name              :: String
@@ -143,6 +158,12 @@ function ResourcePoolConfig(;
     )
 end
 
+"""
+    ResourcePoolRuntime
+
+Live runtime manager for a shared operator/tool pool, holding unit states, pending/active
+resource requests, dispatch rules, and optional shift and path-network bindings.
+"""
 mutable struct ResourcePoolRuntime
     pool_idx          :: Int
     id                :: Symbol
@@ -201,6 +222,11 @@ ResourcePoolExtension() = ResourcePoolExtension(
     end
 end
 
+"""
+    get_resource_pool_runtime(world::SimWorld, pool_id) -> Union{Nothing, ResourcePoolRuntime}
+
+Look up a registered [`ResourcePoolRuntime`](@ref) by `pool_id` on `world`, or `nothing`.
+"""
 @inline function get_resource_pool_runtime(world::SimWorld, pool_id::Union{Symbol, AbstractString})::Union{Nothing, ResourcePoolRuntime}
     ext = SimCore.get_extension(world, ResourcePoolExtension)
     ext === nothing && return nothing
@@ -249,6 +275,12 @@ function _sync_world_resource_pool!(world::SimWorld, pool::ResourcePoolRuntime)
     return rp
 end
 
+"""
+    resource_pool_state_percentages(pool::ResourcePoolRuntime, t::Float64) -> NamedTuple
+
+Flush unit residency accumulators to `t` and return fleet-average percentages across
+`working_pct`, `traveling_pct`, `driving_pct`, `idle_pct`, and `off_shift_pct`.
+"""
 function resource_pool_state_percentages(pool::ResourcePoolRuntime, t::Float64)
     tot = 0.0
     idle = 0.0; tjob = 0.0; work = 0.0; thome = 0.0; drive = 0.0; off = 0.0
@@ -274,6 +306,12 @@ function resource_pool_state_percentages(pool::ResourcePoolRuntime, t::Float64)
     )
 end
 
+"""
+    register_resource_pool!(world::SimWorld, cfg::ResourcePoolConfig) -> ResourcePoolRuntime
+
+Create and register a [`ResourcePoolRuntime`](@ref) on `world` from `cfg`, spawning
+`cfg.capacity` units at `cfg.home_node_id` (or `cfg.base_pos`).
+"""
 function register_resource_pool!(world::SimWorld, cfg::ResourcePoolConfig)::ResourcePoolRuntime
     ext = _get_resource_ext(world)
     net = cfg.path_network_id !== Symbol("") ? get_path_network(world, cfg.path_network_id) : nothing
@@ -327,6 +365,12 @@ function register_resource_pool!(world::SimWorld, cfg::ResourcePoolConfig)::Reso
     return pool
 end
 
+"""
+    register_station_resource_requirements!(world::SimWorld, zone_id::Int, reqs::Vector{ResourceRequirement})
+
+Bind phase-scoped resource requirements (`PHASE_SETUP`, `PHASE_PROCESS`, `PHASE_REPAIR`, etc.)
+to station `zone_id` so the engine seizes and releases units automatically.
+"""
 function register_station_resource_requirements!(world::SimWorld, zone_id::Int, reqs::Vector{ResourceRequirement})
     ext = _get_resource_ext(world)
     ext.station_requirements[zone_id] = copy(reqs)

@@ -36,10 +36,29 @@ Sample one service time from the distribution.
 (sd::ServiceDist)(rng::AbstractRNG) = rand(rng, sd.dist)
 
 # Convenience constructors
-ServiceDist(μ::Float64)                        = ServiceDist(Exponential(1.0/μ))
-exponential_service(μ::Float64)                = ServiceDist(Exponential(1.0/μ))
-deterministic_service(d::Float64)              = ServiceDist(Dirac(d))
-erlang_service(k::Int, μ::Float64)             = ServiceDist(Erlang(k, 1.0/(k*μ)))
+ServiceDist(μ::Float64) = ServiceDist(Exponential(1.0/μ))
+
+"""
+    exponential_service(μ::Float64) -> ServiceDist
+
+Create an exponential service-time distribution with service rate `μ` (mean `1 / μ`).
+"""
+exponential_service(μ::Float64) = ServiceDist(Exponential(1.0/μ))
+
+"""
+    deterministic_service(d::Float64) -> ServiceDist
+
+Create a constant (deterministic) service-time distribution of fixed duration `d` seconds.
+"""
+deterministic_service(d::Float64) = ServiceDist(Dirac(d))
+
+"""
+    erlang_service(k::Int, μ::Float64) -> ServiceDist
+
+Create an Erlang-`k` service-time distribution with overall service rate `μ` (mean `1 / μ`,
+squared coefficient of variation `1 / k`).
+"""
+erlang_service(k::Int, μ::Float64) = ServiceDist(Erlang(k, 1.0/(k*μ)))
 
 # ── Routing policies ───────────────────────────────────────────────────────────
 
@@ -554,6 +573,7 @@ struct ZoneConfig
     conveyor_gap            :: Float64               # clear gap between products [m] (accumulating/indexing)
     setup_policy            :: Union{Nothing, SetupPolicy}
     shift_schedule_name     :: Symbol
+    output_entity_type      :: String
 end
 
 # Backward-compatible 11-argument positional constructor
@@ -564,7 +584,7 @@ ZoneConfig(id::Int, num_servers::Int, capacity::Int, service_dist::ServiceDist,
     ZoneConfig(id, num_servers, capacity, service_dist, arrival, lookahead, downstream,
                routing, queue_discipline, failures, fork_join,
                nothing, :slot_order, :free_flow, 0.5, 1.0, :standard, 5.0, 1.5, false, 0.0,
-               nothing, Symbol(""))
+               nothing, Symbol(""), "")
 
 # Backward-compatible 21-argument positional constructor
 ZoneConfig(id::Int, num_servers::Int, capacity::Int, service_dist::ServiceDist,
@@ -578,7 +598,22 @@ ZoneConfig(id::Int, num_servers::Int, capacity::Int, service_dist::ServiceDist,
                routing, queue_discipline, failures, fork_join,
                custom_discipline, intake_mode, conveyor_mode, conveyor_pitch, conveyor_index_interval,
                process_mode, path_length, nominal_speed, is_conveyor, conveyor_gap,
-               nothing, Symbol(""))
+               nothing, Symbol(""), "")
+
+# Backward-compatible 23-argument positional constructor
+ZoneConfig(id::Int, num_servers::Int, capacity::Int, service_dist::ServiceDist,
+           arrival::ArrivalProcess, lookahead::Float64, downstream::Vector{Int},
+           routing::RoutingPolicy, queue_discipline::QueueDiscipline,
+           failures::FailureModel, fork_join::Union{Nothing, ForkJoinConfig},
+           custom_discipline::Union{Nothing, Function}, intake_mode::Symbol, conveyor_mode::Symbol,
+           conveyor_pitch::Float64, conveyor_index_interval::Float64, process_mode::Symbol,
+           path_length::Float64, nominal_speed::Float64, is_conveyor::Bool, conveyor_gap::Float64,
+           setup_policy::Union{Nothing, SetupPolicy}, shift_schedule_name::Symbol) =
+    ZoneConfig(id, num_servers, capacity, service_dist, arrival, lookahead, downstream,
+               routing, queue_discipline, failures, fork_join,
+               custom_discipline, intake_mode, conveyor_mode, conveyor_pitch, conveyor_index_interval,
+               process_mode, path_length, nominal_speed, is_conveyor, conveyor_gap,
+               setup_policy, shift_schedule_name, "")
 
 function ZoneConfig(;
         id::Int,
@@ -610,7 +645,8 @@ function ZoneConfig(;
         is_conveyor::Bool       = false,
         conveyor_gap::Real      = 0.0,
         setup_policy::Union{Nothing, SetupPolicy} = nothing,
-        shift_schedule_name::Union{Symbol, AbstractString} = Symbol(""))
+        shift_schedule_name::Union{Symbol, AbstractString} = Symbol(""),
+        output_entity_type::AbstractString = "")
 
     num_servers > 0     || throw(ArgumentError("num_servers must be ≥ 1"))
     capacity > 0        || throw(ArgumentError("capacity must be ≥ 1"))
@@ -629,7 +665,31 @@ function ZoneConfig(;
                Float64(conveyor_pitch), Float64(conveyor_index_interval),
                process_mode, Float64(path_length), Float64(nominal_speed), is_conveyor,
                Float64(conveyor_gap), setup_policy,
-               shift_schedule_name isa Symbol ? shift_schedule_name : Symbol(strip(shift_schedule_name)))
+               shift_schedule_name isa Symbol ? shift_schedule_name : Symbol(strip(shift_schedule_name)),
+               String(strip(output_entity_type)))
+end
+
+function _apply_entity_type_template!(world::SimWorld, ent_id::UInt64, type_id::AbstractString; reset_visuals::Bool=true)
+    tid = strip(String(type_id))
+    isempty(tid) && return nothing
+    SimCore.set_entity_attribute!(world, ent_id, "entity_type", tid)
+    SimCore.set_entity_attribute!(world, ent_id, "type", tid)
+    tpl = get(world.entity_type_templates, Symbol(tid), nothing)
+    tpl === nothing && return nothing
+    if reset_visuals
+        haskey(tpl, "mesh") && SimCore.set_entity_visual!(world, ent_id, "mesh_type", string(tpl["mesh"]))
+        haskey(tpl, "color") && SimCore.set_entity_visual!(world, ent_id, "color", tpl["color"])
+        haskey(tpl, "dimensions") && SimCore.set_entity_visual!(world, ent_id, "dimensions", tpl["dimensions"])
+        haskey(tpl, "material_style") && SimCore.set_entity_visual!(world, ent_id, "material_style", string(tpl["material_style"]))
+    end
+    d_attrs = get(tpl, "default_attrs", nothing)
+    if d_attrs isa AbstractDict && !isempty(d_attrs)
+        bag = SimCore.get_entity_attributes(world, ent_id; create=true)
+        for (k, v) in d_attrs
+            haskey(bag, k) || (bag[k] = v)
+        end
+    end
+    return nothing
 end
 
 function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)

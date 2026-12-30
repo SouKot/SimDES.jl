@@ -215,6 +215,11 @@ PathNetworkExtension() = PathNetworkExtension(Dict{Symbol, PathNetworkRuntime}()
     end
 end
 
+"""
+    get_path_network(world::SimWorld, id) -> Union{Nothing, PathNetworkRuntime}
+
+Retrieve the registered [`PathNetworkRuntime`](@ref) named `id` from `world`, or `nothing`.
+"""
 @inline function get_path_network(world::SimWorld, id::Union{Symbol, AbstractString})::Union{Nothing, PathNetworkRuntime}
     ext = SimCore.get_extension(world, PathNetworkExtension)
     ext === nothing && return nothing
@@ -515,6 +520,12 @@ function _enqueue_waiter!(wq::Vector{Tuple{UInt64, Int, Float64}}, mover_uid::UI
     return true
 end
 
+"""
+    try_claim_node!(net::PathNetworkRuntime, node_idx, mover_uid, priority, t) -> Bool
+
+Attempt to reserve capacity on `net.nodes[node_idx]` (and its associated control area, if any)
+for `mover_uid`. Enqueues `mover_uid` on the node's priority wait queue and returns `false` if full or blocked.
+"""
 function try_claim_node!(
     net::PathNetworkRuntime,
     node_idx::Int,
@@ -537,6 +548,12 @@ function try_claim_node!(
     return true
 end
 
+"""
+    release_node!(net::PathNetworkRuntime, node_idx, mover_uid, t) -> Vector{UInt64}
+
+Release `mover_uid`'s reservation on `net.nodes[node_idx]` (and its control area if no other
+node in that area is held by `mover_uid`), returning the vector of woken waiter UIDs.
+"""
 function release_node!(
     net::PathNetworkRuntime,
     node_idx::Int,
@@ -572,6 +589,11 @@ function release_node!(
     return woken
 end
 
+"""
+    try_claim_area!(net::PathNetworkRuntime, area_id, mover_uid, priority, t) -> Bool
+
+Attempt to acquire mutual-exclusion access to control area `area_id` for `mover_uid`.
+"""
 function try_claim_area!(
     net::PathNetworkRuntime,
     area_id::Symbol,
@@ -592,6 +614,11 @@ function try_claim_area!(
     return true
 end
 
+"""
+    release_area!(net::PathNetworkRuntime, area_id, mover_uid, t) -> Vector{UInt64}
+
+Release `mover_uid` from control area `area_id` and return any woken waiting mover UIDs.
+"""
 function release_area!(
     net::PathNetworkRuntime,
     area_id::Symbol,

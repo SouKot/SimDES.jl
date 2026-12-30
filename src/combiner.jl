@@ -261,7 +261,7 @@ function _combiner_apply_merge_rules!(
     src_ids::Vector{UInt64},
 )
     if !isempty(cz.config.output_entity_type)
-        SimCore.set_entity_attribute!(world, out_id, "type", cz.config.output_entity_type)
+        _apply_entity_type_template!(world, out_id, cz.config.output_entity_type)
     end
     isempty(cz.merge_rules_compiled) && return nothing
     isempty(src_ids) && return nothing

@@ -11,7 +11,8 @@ Design ref: §7.5 (Option A — serial loop), §7.8 (SimClock integration)
 """
 
 """
-    sim_loop!(world, fel, configs, clock, rng; t_end, warmup_n) -> SimStats
+    sim_loop!(world, fel, configs, clock, rng; t_end=Inf, warmup_n=0, pipeline=nothing,
+              sync_bufs=nothing, trace=nothing) -> SimStats
 
 Run the DES engine until simulated time `t_end` or the FEL empties.
 
@@ -26,6 +27,10 @@ Returns `world.stats` (a `SimStats` with all collected metrics).
 - `t_end::Float64`: simulation end time (simulated seconds)
 - `warmup_n::Int`: if `> 0`, automatically set `world.stats.warmup_complete = true`
   after this many departures. Default `0` = manual warmup control (backward compat).
+- `pipeline::Union{Nothing,StatsPipeline}`: optional streaming statistics pipeline
+- `sync_bufs::Union{Nothing,HybridSyncBuffers}`: optional hybrid crowd/fluid coupling buffers
+- `trace::Union{Nothing,SimTrace}`: optional opt-in trace recorder for `plot_queue_history`,
+  `plot_gantt`, `plot_dashboard`, and `animate_sim` (zero overhead when `nothing`).
 
 # Example (M/M/1 with automatic warmup after 5,000 departures)
 ```julia
@@ -40,7 +45,8 @@ rng     = Random.MersenneTwister(42)
 
 schedule!(fel, EntityArrival(new_entity_id!(world), 1, rand(rng, Exponential(0.5))), 0.0)
 
-stats = sim_loop!(world, fel, configs, clock, rng; t_end=10_000.0, warmup_n=5_000)
+trace = SimTrace()
+stats = sim_loop!(world, fel, configs, clock, rng; t_end=10_000.0, warmup_n=5_000, trace=trace)
 sm    = sim_summary(stats)
 println("L=\$(sm.L)  Wq=\$(sm.Wq)  util=\$(sm.utilization)")
 ```
@@ -51,7 +57,12 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
                    t_end::Float64 = Inf,
                    warmup_n::Int  = 0,
                    pipeline::Union{Nothing,StatsPipeline}=nothing,
-                   sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing)
+                   sync_bufs::Union{Nothing,HybridSyncBuffers}=nothing,
+                   trace::Union{Nothing,SimTrace}=nothing)
+    if trace !== nothing && !trace.initialized
+        init_trace!(trace, world, world.time)
+    end
+
     while true
         result = safe_dequeue!(fel)
         result === nothing && break   # FEL exhausted
@@ -63,6 +74,9 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
         end
 
         throttle!(clock, t)          # honour speed setting (pause / real-time / fastest)
+        if trace !== nothing
+            _record_trace_snapshots_before!(trace, world, t)
+        end
         world.time = t
 
         dispatch_packed!(world, fel, configs, rng, cev.packed, t; pipeline=pipeline, sync_bufs=sync_bufs)
@@ -75,6 +89,10 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
            world.stats.total_departures >= warmup_n
             world.stats.warmup_complete = true
         end
+
+        if trace !== nothing
+            record_trace_event!(trace, world, t)
+        end
     end
 
     if isfinite(t_end)
@@ -83,6 +101,11 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
                 _update_time_averages!(world, zone, zid, t_end; pipeline=pipeline)
             end
         end
+    end
+
+    if trace !== nothing
+        horizon = isfinite(t_end) ? t_end : world.time
+        finalize_trace!(trace, world, horizon)
     end
 
     return world.stats
@@ -111,7 +134,8 @@ function step_sim!(world::SimWorld, fel::FutureEventList,
                    rng::AbstractRNG;
                    clock::Union{Nothing, SimClock} = nothing,
                    pipeline::Union{Nothing, StatsPipeline} = nothing,
-                   sync_bufs::Union{Nothing, HybridSyncBuffers} = nothing)
+                   sync_bufs::Union{Nothing, HybridSyncBuffers} = nothing,
+                   trace::Union{Nothing, SimTrace} = nothing)
     result = safe_dequeue!(fel)
     result === nothing && return nothing
 
@@ -119,12 +143,19 @@ function step_sim!(world::SimWorld, fel::FutureEventList,
     if clock !== nothing
         throttle!(clock, t)
     end
+    if trace !== nothing
+        !trace.initialized && init_trace!(trace, world, world.time)
+        _record_trace_snapshots_before!(trace, world, t)
+    end
     world.time = t
 
     ev_out = (cev.packed.flags & 0x02) != 0x00 ? cev.inner : nothing
     dispatch_packed!(world, fel, configs, rng, cev.packed, t; pipeline=pipeline, sync_bufs=sync_bufs)
     ev_ret = ev_out === nothing ? cev.inner : ev_out
     SimCore.release_packed_event!(cev.packed)
+    if trace !== nothing
+        record_trace_event!(trace, world, t)
+    end
     return (event = ev_ret, t = t)
 end
 

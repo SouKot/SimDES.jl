@@ -8,6 +8,12 @@ Provides a swappable execution layer for `SimDES`:
   with cache-isolated worker partitions and an adaptive event-density gate.
 """
 
+"""
+    AbstractDESEngine
+
+Abstract supertype for swappable discrete-event execution backends
+([`SerialDESEngine`](@ref) and [`ConservativePDESEngine`](@ref)).
+"""
 abstract type AbstractDESEngine end
 
 """

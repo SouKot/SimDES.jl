@@ -1,53 +1,145 @@
-# Manufacturing Operations & Flow Control (`v0.3.0`)
+# [Manufacturing Operations & Flow Control](@id Manufacturing-and-Flow)
 
-## Generalized MTBF/MTTR Reliability
-
-`GeneralizedFailureModel` extends station and resource-pool availability beyond simple Markovian exponential interruptions via composable `FailureProfile` definitions:
-
-- **Three clock bases (`clock_mode`)**:
-  - `:operating_time` (default for new profiles): accrues wear strictly while `STATE_WORKING`, pausing automatically when starved, blocked, paused, or off-shift.
-  - `:calendar_time`: accrues continuous wall simulation time (with optional `pause_off_shift`).
-  - `:cycle_count`: triggers breakdowns after a sampled number of completed work cycles.
-- **Eight statistical distributions (`FailureDistSpec`)**: `:constant`, `:exponential`, `:weibull`, `:lognormal`, `:gamma`, `:triangular`, `:uniform`, `:normal`.
-- **All four `InterruptionPolicy` modes**: `INTERRUPT_FINISH_CURRENT`, `INTERRUPT_PREEMPT_RESUME`, `INTERRUPT_PREEMPT_RESTART`, `INTERRUPT_PREEMPT_SCRAP`.
-
-Seed initialized zones with `init_failure_clocks!(world, fel, configs, rng, t)`.
+`SimDES.jl` provides declarative manufacturing primitives that track mutually exclusive SEMI E10 7-state residency, Roser active-period bottlenecks, sequence-dependent changeovers, shift calendars, and flow transformation hubs without requiring imperative hook scripts.
 
 ---
 
-## Sequence-Dependent Changeovers (`SetupPolicy`)
+## Generalized Reliability, Changeovers, Shifts & 7-State Bottlenecks
 
-`SetupPolicy` separates family/SKU changeover work from productive cycle time so changeover durations accrue strictly into `STATE_SETUP` instead of inflating `Working` utilization:
+- **`GeneralizedFailureModel` & `FailureProfile`**: Compose multiple independent failure modes on a station or resource pool across 3 wear clocks (`:operating_time`, `:calendar_time`, `:cycle_count`), 8 distributions (`FailureDistSpec`: `:constant`, `:exponential`, `:weibull`, `:lognormal`, `:gamma`, `:triangular`, `:uniform`, `:normal`), and 4 interruption policies (`INTERRUPT_FINISH_CURRENT`, `INTERRUPT_PREEMPT_RESUME`, `INTERRUPT_PREEMPT_RESTART`, `INTERRUPT_PREEMPT_SCRAP`). Initialize clocks via `init_failure_clocks!`.
+- **`SetupPolicy`**: Separates SKU/family changeovers from productive machining into `STATE_SETUP`. Lookup order: hook override → exact `(from, to)` → same family (`0.0`) → `(:*, to)` → `(from, :*)` → `default_changeover`.
+- **`ShiftSchedule` (`init_shift_schedules!`)**: Sparse boundary scheduling (`ScheduledChange{:ShiftChange}`) modulating active capacity (`capacity_scale`) and accruing off-shift time cleanly into `STATE_OFF_SHIFT`.
+- **Roser Bottleneck Detection (`compute_bottleneck_scores`)**: Implements the Roser–Nakano–Tanaka active-period method across uninterrupted active streaks (`Working`, `Setup`, `Failed`, `WaitingResource`).
 
-- Attributes are extracted per entity via `attribute_key` (e.g., `:sku`).
-- `evaluate_setup_duration` resolves `(from, to)` pairs cleanly with fallback order: hook override (`world.zone_setup_time`) → exact `(from, to)` → same family (`0.0`) → `(:*, to)` → `(from, :*)` → `default_changeover`.
-- Supports `__init__` transitions via `first_part_setup` and `SetupComplete` (`EV_SETUP_COMPLETE`) interruption handling.
+### Live Example: 3-Stage CNC Cell With Bottleneck & Gantt Diagnostics
 
----
+```@example mfg_live
+using SimCore, SimDES, CairoMakie, Random
 
-## Shift Calendars & Roser Bottleneck Scoring
+world, fel = SimWorld(), FutureEventList()
 
-- **Sparse Shift Boundaries (`init_shift_schedules!`)**: Binds `SimCore.ShiftSchedule` calendars onto stations, `ResourcePoolRuntime` pools, and `TransporterRuntime` fleets using `ScheduledChange{:ShiftChange}` boundary events, modulating active capacity with `capacity_scale` and enforcing off-shift preemption policies.
-- **7-State Residency & Active-Period Bottleneck Detection**: `compute_bottleneck_scores(world)` implements Roser-Nakano-Tanaka active-period scoring (`0.0..100.0%`) across scheduled non-off-shift time using uninterrupted active streaks (`Working`, `Setup`, `Failed`, `WaitingResource`).
-- **`BlockAtOutlet`**: Routing policy enforcing physical end-stop backpressure when no downstream destination is connected, holding completed entities at the outlet (`zone.parked` or conveyor `path_length`) and stalling upstream feeders until capacity opens.
+# 1. Repeating 60-minute shift (50 min production + 10 min break)
+wins = [
+    ShiftWindow(0.0,    3000.0; capacity_scale = 1.0, kind = :work,  label = "Work"),
+    ShiftWindow(3000.0, 3600.0; capacity_scale = 0.0, kind = :break, label = "Break"),
+]
+world.shift_schedules[:shift_60m] = ShiftSchedule(:shift_60m, 3600.0, wins;
+                                                  interruption_policy = INTERRUPT_PREEMPT_RESUME)
+
+# 2. SKU changeover matrix & Weibull operating-time spindle wear on CNC Mill
+cnc_setup = SetupPolicy(;
+    attribute_key = :sku,
+    matrix = Dict((:A, :B) => FailureDistSpec(:constant, 45.0),
+                  (:B, :A) => FailureDistSpec(:constant, 30.0),
+                  (:*, :C) => FailureDistSpec(:constant, 60.0)),
+    first_part_setup = false,
+)
+wear = FailureProfile(;
+    name = :spindle_wear, clock_mode = :operating_time,
+    ttf = FailureDistSpec(:weibull, 2.2, 1200.0, 0.0),
+    ttr = FailureDistSpec(:lognormal, 180.0, 45.0),
+    interruption_policy = INTERRUPT_PREEMPT_RESUME,
+)
+
+c1 = ZoneConfig(id = 1, num_servers = 1, capacity = 50, service_dist = deterministic_service(20.0), routing = FixedRoute(2))
+c2 = ZoneConfig(id = 2, num_servers = 1, capacity = 40, service_dist = erlang_service(3, 1.0 / 32.0), routing = FixedRoute(3),
+                failures = GeneralizedFailureModel([wear]), setup_policy = cnc_setup, shift_schedule_name = :shift_60m)
+c3 = ZoneConfig(id = 3, num_servers = 1, capacity = 3,  service_dist = deterministic_service(24.0), routing = ExitSystem())
+configs = Dict(1 => c1, 2 => c2, 3 => c3)
+build_world!(world, c1, c2, c3)
+world.stats.warmup_complete = true
+for z in 1:3; world.zone_stats[z].warmup_complete = true; end
+
+rng = MersenneTwister(2026)
+init_shift_schedules!(world, fel, configs, 0.0; rng = rng)
+init_failure_clocks!(world, fel, configs, rng, 0.0)
+
+skus = ("A", "A", "B", "B", "C")
+for k in 1:120
+    eid = new_entity_id!(world)
+    set_entity_attribute!(world, eid, "sku", skus[mod1(k, length(skus))])
+    schedule!(fel, EntityArrival(eid, 1, 45.0 * (k - 1)), 45.0 * (k - 1))
+end
+
+trace = SimTrace()
+sim_loop!(world, fel, configs, SimClock(Inf), rng; t_end = 7200.0, trace = trace)
+
+names = Dict(1 => "Prep", 2 => "CNC Mill", 3 => "Inspection")
+bn = compute_bottleneck_scores(world)
+println("Roser Bottleneck Scores: ", Dict(names[k] => round(v; digits = 1) for (k, v) in bn))
+
+save("mfg_bottlenecks.png", plot_bottlenecks(world; names = names, title = "7-State SEMI E10 Breakdown & Bottleneck Scores"))
+save("mfg_gantt.png", plot_gantt(trace; names = names, t_range = (0.0, 3600.0), title = "First-Hour Station State Timeline"))
+nothing # hide
+```
+
+![7-State Breakdown & Bottlenecks](mfg_bottlenecks.png)
+
+![First-Hour 7-State Gantt Timeline](mfg_gantt.png)
 
 ---
 
 ## Flow Transformation & Decision Hubs
 
-### `CombinerRuntime` (`:pack`, `:join`, `:batch`)
+| Hub | Runtime / Config | Modes & Key Features |
+| :--- | :--- | :--- |
+| **Combiner** | `CombinerRuntime` / `CombinerConfig` / `BOMPortSpec` | `:pack` (reversible container packing), `:join` (permanent BOM assembly), `:batch` (fixed lot), per-port staging buffers, `match_attribute` keyed sync, `AttributeMergeRule`, `output_entity_type`. |
+| **Diverter** | `DiverterRuntime` / `DiverterConfig` | Zero-code branch sorter with 8 strategies (`LowestUtilizationRoute`, `MostFreeCapacityRoute`, `SequencePatternRoute`, `AttributeRuleRoute`, `PriorityBandRoute`, `RoundRobinRoute`, `ProbRoute`, `ShortestQueueRoute`), nonzero `switch_time_sec`, and `blocked_behavior ∈ (:block_upstream, :reroute_open, :overflow_port)`. |
+| **Separator** | `SeparatorRuntime` / `SeparatorConfig` / `DismantleEntry` | `:unpack` (extract packed children FIFO/LIFO), `:dismantle` (BOM teardown), `:clone` (parallel copies), staggered `release_interval_sec`, per-port backpressure. |
 
-- Configured via `CombinerConfig` and `BOMPortSpec` rules and registered with `register_combiner!(world, cfg)` / `register_combiner_input_port!`.
-- Each arrival port (`carrier_in` and component ports) owns an independent staging buffer so slow feeders cannot head-of-line deadlock other ports.
-- Supports reversible hierarchical packing (`:pack`), permanent component merge (`:join`), keyed `match_attribute` synchronization, `AttributeMergeRule` propagation, and `ScheduledChange{:BatchTimeout}` partial-batch timeouts.
+### Declarative Entity-Type Transformation (`output_entity_type`)
 
-### `SeparatorRuntime` (`:unpack`, `:dismantle`, `:clone`)
+Setting `output_entity_type = "loaded_pallet"` on a Server, Combiner, or Separator `:dismantle` entry automatically updates `"entity_type"` / `"type"` on outgoing items and applies matching template defaults from `world.globals["entity_type_templates"]` with zero hook code.
 
-- Configured via `SeparatorConfig` and `DismantleEntry` tables and registered with `register_separator!(world, cfg)`.
-- Unpacks parent containers (`:unpack`, FIFO/LIFO with optional carrier destruction), permanently tears down BOM kits (`:dismantle`), or emits parallel clones (`:clone`).
-- Staggers releases via `release_interval_sec` and tracks per-port downstream blocking into `STATE_BLOCKED`.
+### Live Example: Palletizing → Attribute Sorting → Reversible Unpacking
 
-### `DiverterRuntime`
+```@example mfg_flow
+using SimCore, SimDES, Random
 
-- Zero-code multi-output routing hub (`DiverterConfig`, `register_diverter!`) supporting zero-delay (`0.0 s`) or nonzero switch times and deterministic committed-branch state under upstream blocking.
-- Supports 8 declarative strategies (`LowestUtilizationRoute`, `MostFreeCapacityRoute`, `SequencePatternRoute`, `AttributeRuleRoute` / `AttributeRuleSpec`, `PriorityBandRoute`, `RoundRobinRoute`, `ProbRoute`, `ShortestQueueRoute`) plus `:custom_hook` and `blocked_behavior ∈ (:block_upstream, :reroute_open, :overflow_port)`.
+world, fel = SimWorld(), FutureEventList()
+c1 = ZoneConfig(id = 1, num_servers = 1, capacity = 100, service_dist = deterministic_service(3.0),
+                routing = FixedRoute(2), output_entity_type = "loaded_pallet")
+c2 = ZoneConfig(id = 2, num_servers = 1, capacity = 10,  service_dist = deterministic_service(0.2),
+                routing = AttributeRuleRoute([AttributeRuleSpec("tier", :eq, "EXPRESS", 3)], 4))
+c3 = ZoneConfig(id = 3, num_servers = 1, capacity = 10,  service_dist = deterministic_service(2.0), routing = ExitSystem())
+c4 = ZoneConfig(id = 4, num_servers = 1, capacity = 20,  service_dist = deterministic_service(2.5), routing = ExitSystem())
+c5 = ZoneConfig(id = 5, num_servers = 1, capacity = 200, service_dist = deterministic_service(0.1), routing = ExitSystem())
+c6 = ZoneConfig(id = 6, num_servers = 1, capacity = 400, service_dist = deterministic_service(0.1), routing = ExitSystem())
+configs = Dict(1 => c1, 2 => c2, 3 => c3, 4 => c4, 5 => c5, 6 => c6)
+build_world!(world, c1, c2, c3, c4, c5, c6)
+world.stats.warmup_complete = true
+for z in 1:6; world.zone_stats[z].warmup_complete = true; end
+
+register_combiner!(world, CombinerConfig(
+    zone_id = 1, mode = :pack,
+    bom = [BOMPortSpec("box_in", 4; port_idx = 2, buffer_capacity = 200)],
+    carrier_buffer_cap = 50, output_entity_type = "loaded_pallet",
+    attribute_merge_rules = [AttributeMergeRule("weight_kg", :sum)],
+))
+div_st = register_diverter!(world, DiverterConfig(
+    zone_id = 2, strategy = :attribute_rules,
+    out_ports = [("express", 3), ("standard", 4)],
+))
+sep_e = register_separator!(world, SeparatorConfig(zone_id = 3, mode = :unpack, out_targets = [5, 6], unpack_qty = 0))
+sep_s = register_separator!(world, SeparatorConfig(zone_id = 4, mode = :unpack, out_targets = [5, 6], unpack_qty = 0))
+
+for p in 1:16
+    ta = 4.0 * (p - 1)
+    pid = new_entity_id!(world)
+    set_entity_attribute!(world, pid, "tier", isodd(p) ? "EXPRESS" : "STANDARD")
+    set_entity_attribute!(world, pid, "weight_kg", 15.0)
+    schedule!(fel, EntityArrival(pid, 1, ta, 0, false, UInt16(1)), ta)
+    for k in 1:4
+        bid = new_entity_id!(world)
+        set_entity_attribute!(world, bid, "weight_kg", 5.0)
+        schedule!(fel, EntityArrival(bid, 1, ta, 0, false, UInt16(2)), ta)
+    end
+end
+
+sim_loop!(world, fel, configs, SimClock(Inf), MersenneTwister(88); t_end = 300.0)
+println("Diverter counts = ", div_st.counts_by_port)
+println("Pallets returned = ", world.zone_stats[5].total_departures,
+        " | Individual boxes shipped = ", world.zone_stats[6].total_departures)
+```
+
+See standalone scripts `examples/07_bottlenecks_failures_changeovers_shifts.jl` and `examples/08_combiner_diverter_separator_cell.jl`.

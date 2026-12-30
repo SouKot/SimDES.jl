@@ -60,3 +60,26 @@ jobs:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  examples-and-makie:
+    name: Examples (01..12) & SimDESMakieExt (CairoMakie)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - name: Run SimDESMakieExt & standalone examples suite
+        env:
+          JULIA_NUM_THREADS: '2'
+        run: |
+          julia -e '
+            using Pkg
+            Pkg.activate(mktempdir())
+            Pkg.develop(PackageSpec(path = pwd()))
+            Pkg.add(["Test", "CairoMakie", "Distributions", "Random", "Printf", "SimCore"])
+            include("test/test_makie_ext.jl")
+            include("test/test_examples.jl")
+          '
