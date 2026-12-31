@@ -63,36 +63,53 @@ function sim_loop!(world::SimWorld, fel::FutureEventList,
         init_trace!(trace, world, world.time)
     end
 
-    while true
-        result = safe_dequeue!(fel)
-        result === nothing && break   # FEL exhausted
+    prev_cfg_ref = world._configs_synced_ref
+    prev_fast = world._fast_loop_ready
+    _sync_world_configs!(world, configs)
+    try
+        q = fel.queue
+        cancelled = fel.cancelled
+        while true
+            node = if Base.isempty(cancelled)
+                Base.isempty(q) && break
+                pop_node!(q)
+            else
+                n = safe_dequeue_node!(fel)
+                n === nothing && break
+                n
+            end
 
-        cev, t = result
-        if t > t_end
-            SimCore.release_packed_event!(cev.packed)
-            break
+            t = node.t
+            pe = node.event.packed
+            if t > t_end
+                SimCore.release_packed_event!(pe)
+                break
+            end
+
+            throttle!(clock, t)          # honour speed setting (pause / real-time / fastest)
+            if trace !== nothing
+                _record_trace_snapshots_before!(trace, world, t)
+            end
+            world.time = t
+
+            _dispatch_packed_pos!(world, fel, configs, rng, pe, t, pipeline, sync_bufs)
+            SimCore.release_packed_event!(pe)
+
+            # Automated warmup: flip flag after warmup_n departures
+            # world.stats.total_departures is always incremented by record_departure!,
+            # even before warmup_complete is true, so this is a reliable trigger.
+            if warmup_n > 0 && !world.stats.warmup_complete &&
+               world.stats.total_departures >= warmup_n
+                world.stats.warmup_complete = true
+            end
+
+            if trace !== nothing
+                record_trace_event!(trace, world, t)
+            end
         end
-
-        throttle!(clock, t)          # honour speed setting (pause / real-time / fastest)
-        if trace !== nothing
-            _record_trace_snapshots_before!(trace, world, t)
-        end
-        world.time = t
-
-        dispatch_packed!(world, fel, configs, rng, cev.packed, t; pipeline=pipeline, sync_bufs=sync_bufs)
-        SimCore.release_packed_event!(cev.packed)
-
-        # Automated warmup: flip flag after warmup_n departures
-        # world.stats.total_departures is always incremented by record_departure!,
-        # even before warmup_complete is true, so this is a reliable trigger.
-        if warmup_n > 0 && !world.stats.warmup_complete &&
-           world.stats.total_departures >= warmup_n
-            world.stats.warmup_complete = true
-        end
-
-        if trace !== nothing
-            record_trace_event!(trace, world, t)
-        end
+    finally
+        world._configs_synced_ref = prev_cfg_ref
+        world._fast_loop_ready = prev_fast
     end
 
     if isfinite(t_end)

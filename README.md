@@ -59,13 +59,13 @@ println("Mean System Wait W: ", round(summary.W; digits=3))
 
 Because `SimDES.jl` packs events into 48-byte `isbitstype` structs inside a contiguous `FlatBinaryMinHeap` (rather than allocating per-entity coroutines or closures) and ships industrial primitives, output analysis, and Makie recipes out of the box, it outperforms general-purpose coroutine/callback DES packages by orders of magnitude while eliminating boilerplate:
 
-| Benchmark / Capability | `SimDES.jl` + `SimCore.jl` | `ConcurrentSim.jl v1.5.2` | `DiscreteEvents.jl v0.3.5` | `SimPy 4.1.2` (Python) |
-| :--- | :--- | :--- | :--- | :--- |
-| **$M/M/1$ (`~2.0M` events)** | **`13.79M ev/s`** (`0.145 s`, **`3.47 MiB`**) | `0.28M ev/s` (`48.7×` slower, `12.0 GiB`) | `0.94M ev/s` (`14.6×` slower, `2.07 GiB`) | `0.47M ev/s` (`29.4×` slower) |
-| **64-Zone Plant (`3.82M` ev, 8T PDES)** | **`29.80M ev/s`** (`0.128 s`, **bit-exact `1T==8T`**) | `0.28M ev/s` (`107.4×` slower, 1T only) | Single-clock / experimental | Single-threaded |
-| **Conveyors, Failures, Setups, Shifts, Racks, AGVs** | **Built-in & verified** | DIY (`Resource` / `Store`) | DIY (`event!` callbacks) | DIY (`Resource` / `Container`) |
-| **Output Analysis & 10 Makie Recipes** | **Built-in** (`StatsPipeline`, Welch, 95% Student-$t$ CIs, `SimDESMakieExt`) | DIY | DIY | DIY |
-| **Imperative `@yield` Coroutines / License** | Zone-graph + hooks · **AGPLv3** *(OEM option)* | **Best-in-class Julia** · MIT | `Channel` tasks · MIT | **Best-in-class Python** · MIT |
+| Benchmark / Capability | `SimDES.jl` + `SimCore.jl` | `Agents.jl v7.1.3` (`EventQueueABM`) | `ConcurrentSim.jl v1.5.2` | `DiscreteEvents.jl v0.3.5` | `SimPy 4.1.2` (Python) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **$M/M/1$ (`~2.0M` events, 1T)** | **`18.91M ev/s`** (`0.106 s`, **`0.255 MiB`**) | `22.9M` (customer-agent, `31.1 MiB`) / `36.2M` (hand-coded scalar loop) | `0.28M ev/s` (`66.7×` slower, `12.0 GiB`) | `0.94M ev/s` (`20.0×` slower, `2.07 GiB`) | `0.47M ev/s` (`40.2×` slower) |
+| **64-Zone Plant (`3.82M` ev, 8T PDES)** | **`72.39M ev/s`** (`0.053 s`, **bit-exact `1T==8T`**) | `27.83M ev/s` (`2.6×` slower, 1T max) | `0.28M ev/s` (`260.7×` slower, 1T only) | Single-clock / experimental | Single-threaded |
+| **Conveyors, Failures, Setups, Shifts, Racks, AGVs** | **Built-in & verified** | DIY (ABM focus) | DIY (`Resource` / `Store`) | DIY (`event!` callbacks) | DIY (`Resource` / `Container`) |
+| **Output Analysis & 10 Makie Recipes** | **Built-in** (`StatsPipeline`, Welch, 95% Student-$t$ CIs, `SimDESMakieExt`) | `abmplot` (stats DIY) | DIY | DIY | DIY |
+| **Imperative `@yield` Coroutines / License** | Zone-graph + hooks · **AGPLv3** *(OEM option)* | Callback actions · MIT | **Best-in-class Julia** · MIT | `Channel` tasks · MIT | **Best-in-class Python** · MIT |
 
 *Measured on Intel Core i9-12900KF, Julia 1.13.0, median of 3 runs post-JIT. See the [Benchmarks & Ecosystem Comparison](https://SouKot.github.io/SimDES.jl/dev/benchmarks_and_comparison/) guide for full methodology and local reproduction commands.*
 

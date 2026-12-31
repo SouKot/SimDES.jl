@@ -694,6 +694,7 @@ end
 
 function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)
     zone.cached_config = cfg
+    zone.config_capacity = cfg.capacity
     zone.is_conveyor = cfg.is_conveyor
     zone.conveyor_mode = cfg.conveyor_mode
     zone.process_mode = cfg.process_mode
@@ -747,6 +748,20 @@ function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)
         zone.fixed_route_to = 0
     end
 
+    zone.is_simple_station = (
+        !cfg.is_conveyor &&
+        cfg.conveyor_mode === :free_flow &&
+        cfg.process_mode === :standard &&
+        cfg.fork_join === nothing &&
+        cfg.failures isa NoFailure &&
+        cfg.setup_policy === nothing &&
+        cfg.shift_schedule_name === Symbol("") &&
+        cfg.queue_discipline == FIFO &&
+        cfg.custom_discipline === nothing &&
+        isempty(cfg.output_entity_type) &&
+        (zone.routing_kind == 0x00 || zone.routing_kind == 0x01)
+    )
+
     if !isempty(world.zone_attributes)
         bag = get(world.zone_attributes, cfg.id, nothing)
         if bag !== nothing
@@ -756,6 +771,57 @@ function _bind_zone_config!(world::SimWorld, zone::ZoneState, cfg::ZoneConfig)
         end
     end
     return zone
+end
+
+@inline function _compute_zone_fast_ready(zone::ZoneState)::Bool
+    return zone.is_simple_station &&
+           !zone.is_conveyor &&
+           zone.conveyor_mode === :free_flow &&
+           zone.process_mode === :standard &&
+           !zone.is_paused &&
+           !zone.off_shift &&
+           !zone.off_shift_pending &&
+           zone.shift_capacity_scale == 1.0 &&
+           zone.num_servers == zone.nominal_servers &&
+           isempty(zone.in_setup) &&
+           isempty(zone.parked) &&
+           isempty(zone.waiting_resource) &&
+           isempty(zone.preempted) &&
+           isempty(zone.preempted_setup)
+end
+
+@inline function _world_is_simple(world::SimWorld)::Bool
+    return isempty(world.extensions) &&
+           !world.has_conveyor_zones &&
+           isempty(world.entity_route_overrides) &&
+           isempty(world.entity_attributes) &&
+           isempty(world.zone_setup_time) &&
+           isempty(world.zone_service_override) &&
+           isempty(world.sub_entity_map) &&
+           world.total_parked_count == 0 &&
+           isempty(world.port_directory.wires) &&
+           isempty(world.entity_kinematics)
+end
+
+@noinline function _refresh_all_fast_flags!(world::SimWorld)
+    world._fast_loop_ready = _world_is_simple(world)
+    for (_, zone) in world.zone_states
+        zone.fast_ready = _compute_zone_fast_ready(zone)
+    end
+    return nothing
+end
+
+function _sync_world_configs!(world::SimWorld, configs::Dict{Int, ZoneConfig})
+    for (zid, zone) in world.zone_states
+        cfg = get(configs, zid, nothing)
+        if cfg !== nothing && zone.cached_config !== cfg
+            _bind_zone_config!(world, zone, cfg)
+        end
+        zone.fast_ready = _compute_zone_fast_ready(zone)
+    end
+    world._configs_synced_ref = configs
+    world._fast_loop_ready = _world_is_simple(world)
+    return nothing
 end
 
 """

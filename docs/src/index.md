@@ -19,7 +19,7 @@
 
 ## Choosing Between `SimDES.jl`, `SimCore.jl`, and HERMES Studio
 
-- Use **`SimDES.jl`** when you want a ready-to-run Julia discrete-event simulator delivering **`13.8M` serial / `29.8M` 8-thread PDES events/s** (`15×–107×` faster and `600×–3,500×` lower heap allocation than coroutine/callback peers — see [Benchmarks & Ecosystem Comparison](@ref Benchmarks-and-Comparison)) with built-in queueing networks, ZPA conveyors, manufacturing cells (breakdowns, changeovers, shifts, combiners, diverters, separators), warehouses (3D racks, path networks, AGVs, walking operators), textbook output analysis, and 10 Makie visualization recipes.
+- Use **`SimDES.jl`** when you want a ready-to-run Julia discrete-event simulator delivering **`18.9M` serial / `72.4M` 8-thread PDES events/s** (`20×–260×` faster and `8,130×–47,200×` lower heap allocation than coroutine/callback peers, and `2.6×` faster than `Agents.jl` on multi-cell plants — see [Benchmarks & Ecosystem Comparison](@ref Benchmarks-and-Comparison)) with built-in queueing networks, ZPA conveyors, manufacturing cells (breakdowns, changeovers, shifts, combiners, diverters, separators), warehouses (3D racks, path networks, AGVs, walking operators), textbook output analysis, and 10 Makie visualization recipes.
 - Use **[`SimCore.jl`](https://SouKot.github.io/SimCore.jl/)** directly if you are building a custom simulator from scratch and only need the underlying event kernel, clocks, streaming statistics, PLC control networks, or hardware planner.
 - Use **[HERMES Studio](https://soukot.github.io/HERMES-Studio/)** if you want an interactive 2D/3D desktop visual authoring environment built on `SimCore.jl` and `SimDES.jl`.
 

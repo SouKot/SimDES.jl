@@ -115,6 +115,7 @@ function _build_submodel_world(master_world::SimWorld, zone_ids::Vector{Int})::S
     )
     sm_world.time = master_world.time
     sm_world._next_entity_id = master_world._next_entity_id
+    sm_world._shared_entity_ids = true
     sm_world.stats.warmup_complete = master_world.stats.warmup_complete
     if haskey(master_world.zone_stats, 0)
         z0 = SimStats()
@@ -544,10 +545,11 @@ function sync_submodel_worlds_to_master!(engine::ConservativePDESEngine, master_
     return master_world
 end
 
-@inline function _flush_staged_outbox!(engine::ConservativePDESEngine, sm::SubModelPartition)
-    isempty(sm.fel.staged_outbox) && return nothing
+@inline function _flush_staged_outbox!(engine::ConservativePDESEngine, sm::SubModelPartition)::Int
+    isempty(sm.fel.staged_outbox) && return 0
     z2sm = engine.zone_to_submodel_vec
     z2sm_len = length(z2sm)
+    sent = 0
     for out_node in sm.fel.staged_outbox
         pe = out_node.event.packed
         tz = _event_target_zone(pe)
@@ -580,10 +582,13 @@ end
             out_node.t,
         )
         push_sync_event!(engine.submodels[target_sm].inbox, sync_ev)
+        sent += 1
     end
     empty!(sm.fel.staged_outbox)
-    return nothing
+    return sent
 end
+
+const _PDES_MAX_OUTBOX_PER_WINDOW = 512
 
 @inline function _execute_submodel_window!(
     engine::ConservativePDESEngine,
@@ -594,26 +599,39 @@ end
 )
     sm.events_in_window = 0
     horizon_ps = sm.safe_horizon_ps
-    while (k = peek_key(sm.fel)) !== nothing && k.t_ps <= horizon_ps
-        node = safe_dequeue_node!(sm.fel)
-        node === nothing && break
+    has_outgoing = !isempty(@inbounds engine.dep_graph.outgoing[sm.submodel_id])
+    outbox_sent = 0
+    fel = sm.fel
+    q = fel.queue
+    cancelled = fel.cancelled
+    lw = sm.local_world
+    srng = sm.rng
+    while true
+        node = if Base.isempty(cancelled)
+            Base.isempty(q) && break
+            peek_node(q).key.t_ps <= horizon_ps || break
+            pop_node!(q)
+        else
+            k = peek_key(fel)
+            (k === nothing || k.t_ps > horizon_ps) && break
+            n = safe_dequeue_node!(fel)
+            n === nothing && break
+            n
+        end
         pe = node.event.packed
-        sm.local_world.time = node.t
-        sm.fel.active_origin_zone = default_event_zone(pe)
-        dispatch_packed!(
-            sm.local_world,
-            sm.fel,
-            configs,
-            sm.rng,
-            pe,
-            node.t;
-            pipeline = pipeline,
-            sync_bufs = sync_bufs,
-        )
+        t = node.t
+        lw.time = t
+        fel.active_origin_zone = default_event_zone(pe)
+        _dispatch_packed_pos!(lw, fel, configs, srng, pe, t, pipeline, sync_bufs)
         SimCore.release_packed_event!(pe)
-        sm.fel.active_origin_zone = Int32(0)
-        _flush_staged_outbox!(engine, sm)
+        fel.active_origin_zone = Int32(0)
+        if !isempty(fel.staged_outbox)
+            outbox_sent += _flush_staged_outbox!(engine, sm)
+        end
         sm.events_in_window += 1
+        if has_outgoing && outbox_sent >= _PDES_MAX_OUTBOX_PER_WINDOW
+            break
+        end
     end
     sm.total_executed += sm.events_in_window
     return nothing
@@ -646,20 +664,41 @@ function step_des_engine_until!(
     ceiling_ps = to_picoseconds(t_target)
     n_exec = Int64(0)
     fel = engine.fel
-    while (k = peek_key(fel)) !== nothing && k.t_ps <= ceiling_ps
-        node = safe_dequeue_node!(fel)
-        node === nothing && break
-        pe = node.event.packed
-        world.time = node.t
-        if fel.deterministic_mode
-            fel.active_origin_zone = default_event_zone(pe)
+    q = fel.queue
+    cancelled = fel.cancelled
+    det_mode = fel.deterministic_mode
+    prev_cfg_ref = world._configs_synced_ref
+    prev_fast = world._fast_loop_ready
+    _sync_world_configs!(world, configs)
+    try
+        while true
+            node = if Base.isempty(cancelled)
+                Base.isempty(q) && break
+                peek_node(q).key.t_ps <= ceiling_ps || break
+                pop_node!(q)
+            else
+                k = peek_key(fel)
+                (k === nothing || k.t_ps > ceiling_ps) && break
+                n = safe_dequeue_node!(fel)
+                n === nothing && break
+                n
+            end
+            pe = node.event.packed
+            t = node.t
+            world.time = t
+            if det_mode
+                fel.active_origin_zone = default_event_zone(pe)
+            end
+            _dispatch_packed_pos!(world, fel, configs, rng, pe, t, pipeline, sync_bufs)
+            SimCore.release_packed_event!(pe)
+            if det_mode
+                fel.active_origin_zone = Int32(0)
+            end
+            n_exec += 1
         end
-        dispatch_packed!(world, fel, configs, rng, pe, node.t; pipeline = pipeline, sync_bufs = sync_bufs)
-        SimCore.release_packed_event!(pe)
-        if fel.deterministic_mode
-            fel.active_origin_zone = Int32(0)
-        end
-        n_exec += 1
+    finally
+        world._configs_synced_ref = prev_cfg_ref
+        world._fast_loop_ready = prev_fast
     end
     world.time = t_target
     engine.total_events += n_exec
@@ -979,7 +1018,15 @@ function step_des_engine_until!(
     if K == 1
         sm = engine.submodels[1]
         sm.safe_horizon_ps = ceiling_ps
-        _execute_submodel_window!(engine, sm, configs; pipeline = pipeline, sync_bufs = sync_bufs)
+        prev_cfg_ref = sm.local_world._configs_synced_ref
+        prev_fast = sm.local_world._fast_loop_ready
+        _sync_world_configs!(sm.local_world, configs)
+        try
+            _execute_submodel_window!(engine, sm, configs; pipeline = pipeline, sync_bufs = sync_bufs)
+        finally
+            sm.local_world._configs_synced_ref = prev_cfg_ref
+            sm.local_world._fast_loop_ready = prev_fast
+        end
         world.time = t_target
         engine.total_windows += 1
         engine.serial_windows += 1
@@ -995,6 +1042,9 @@ function step_des_engine_until!(
     spin_pool_entered = false
     can_use_spin = Threads.threadid() == 1 && Threads.nthreads() > 1 && engine.n_workers > 1
 
+    for sm in engine.submodels
+        _sync_world_configs!(sm.local_world, configs)
+    end
     try
         while true
             # Phase 1a: Drain cross-SubModel inboxes & update local_next_ps
@@ -1118,6 +1168,10 @@ function step_des_engine_until!(
             end
         end
     finally
+        for sm in engine.submodels
+            sm.local_world._configs_synced_ref = nothing
+            sm.local_world._fast_loop_ready = false
+        end
         if spin_pool_entered && pool !== nothing
             pool.step_state[] = Int64(0)
             pool.active_workers = 0

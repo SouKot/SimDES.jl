@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.1] - 2026-12-30
+
+### Changed
+- **Major Serial & Multi-Core PDES Performance Overhaul (`dispatch.jl`, `fel.jl`, `zone.jl`, `loop.jl`, `pdes/engine.jl`):**
+  - Boosted single-threaded $M/M/1$ throughput from `9.5M` to **`18.9M events/s`** while slashing total heap allocations from `3.47 MiB` down to **`0.255 MiB` (`0.13 bytes/event`)**, and boosted 64-zone 8-thread Conservative PDES throughput from `13.8M` (`v0.4.0`) / `29.8M` (`v0.2.0`) to **`72.4M events/s`** (`7.19×` faster than serial, bit-exact parity).
+  - Introduced bounded wave-front cross-SubModel execution in `ConservativePDESEngine` (`_PDES_MAX_OUTBOX_PER_WINDOW = 512`), eliminating downstream inbox/FEL/table overflow on DAG topologies and allowing even small 4-stage pipelines to scale cleanly (`18.2M events/s` on 4 cores, `1.75×` faster than serial).
+  - Split cold 8-state/multi-feature dispatch logic into `@noinline` slow paths, pre-synchronized `ZoneConfig` caches at loop entry to eliminate per-event `Dict` lookups, skipped redundant `pending_arrivals` set mutations on unbounded non-conveyor zones, shrank `HeapNode` to 88 bytes, and eliminated keyword-wrapper overhead in packed event scheduling/dispatch.
+- **Updated Benchmarks & `Agents.jl` Comparison (`docs/src/benchmarks_and_comparison.md`, `README.md`):** Added reproducible head-to-head `Agents.jl v7.1.3` (`EventQueueABM`) benchmarks alongside `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`.
+
 ## [v0.4.0] - 2026-12-30
 
 ### Added

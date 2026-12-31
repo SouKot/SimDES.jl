@@ -23,8 +23,16 @@ Single entry in `FlatBinaryMinHeap`.
 struct HeapNode
     key   :: EventKey
     event :: CancellableEvent
-    t     :: Float64
 end
+
+@inline HeapNode(key::EventKey, event::CancellableEvent, ::Float64) = HeapNode(key, event)
+
+@inline function Base.getproperty(n::HeapNode, s::Symbol)
+    s === :t && return getfield(n, :event).time
+    return getfield(n, s)
+end
+
+Base.propertynames(::HeapNode) = (:key, :event, :t)
 
 """
     FlatBinaryMinHeap
@@ -73,8 +81,7 @@ end
     return nothing
 end
 
-@inline function _sift_down!(nodes::Vector{HeapNode}, idx::Int, len::Int)
-    item = @inbounds nodes[idx]
+@inline function _sift_down!(nodes::Vector{HeapNode}, idx::Int, len::Int, item::HeapNode)
     item_key = item.key
     half = len >> 1
     while idx <= half
@@ -100,9 +107,15 @@ end
     return nothing
 end
 
+@inline function _sift_down!(nodes::Vector{HeapNode}, idx::Int, len::Int)
+    return _sift_down!(nodes, idx, len, @inbounds nodes[idx])
+end
+
 @inline function push_node!(h::FlatBinaryMinHeap, key::EventKey, cev::CancellableEvent, t::Float64)
-    push!(h.nodes, HeapNode(key, cev, t))
-    _sift_up!(h.nodes, Base.length(h.nodes))
+    nodes = h.nodes
+    push!(nodes, HeapNode(key, cev))
+    len = Base.length(nodes)
+    len > 1 && _sift_up!(nodes, len)
     return h
 end
 
@@ -113,9 +126,10 @@ end
     top = @inbounds nodes[1]
     last_item = pop!(nodes)
     new_len = len - 1
-    if new_len > 0
+    if new_len > 1
+        _sift_down!(nodes, 1, new_len, last_item)
+    elseif new_len == 1
         @inbounds nodes[1] = last_item
-        _sift_down!(nodes, 1, new_len)
     end
     return top
 end
@@ -346,6 +360,45 @@ encounters it in the FEL, the event will be silently skipped.
 """
 cancel!(fel::FutureEventList, id::UInt64) = (push!(fel.cancelled, id); nothing)
 
+@inline function _schedule_packed_fast_ps!(
+    fel::FutureEventList,
+    pe::PackedEvent,
+    tf::Float64,
+    actual_ps::Int64,
+)::UInt64
+    local_id = (fel.next_local_id += UInt64(1))
+    if fel.deterministic_mode
+        p_eps = default_event_priority_eps(pe)
+        orig_z = fel.active_origin_zone != Int32(0) ? fel.active_origin_zone : default_event_zone(pe)
+        z_seq = _next_zone_seq!(fel.zone_seqs, orig_z)
+        ev_id = ((UInt64(orig_z & Int32(0xFFFF))) << 44) | (z_seq & UInt64(0x00000FFFFFFFFFFF))
+        cev = CancellableEvent(ev_id, pe, tf)
+        key = EventKey(actual_ps, p_eps, orig_z, z_seq)
+    else
+        cev = CancellableEvent(local_id, pe, tf)
+        key = EventKey(actual_ps, Int32(0), Int32(0), local_id)
+    end
+
+    if fel.owned_zones !== nothing
+        tz = _fel_target_zone(pe)
+        if tz > 0
+            mask = fel.owned_zones_mask
+            in_owned = tz <= length(mask) ? (@inbounds mask[tz]) : (tz in fel.owned_zones)
+            if !in_owned
+                push!(fel.staged_outbox, HeapNode(key, cev))
+                return cev.id
+            end
+        end
+    end
+
+    push_node!(fel.queue, key, cev, tf)
+    return cev.id
+end
+
+@inline function _schedule_packed_fast!(fel::FutureEventList, pe::PackedEvent, tf::Float64)::UInt64
+    return _schedule_packed_fast_ps!(fel, pe, tf, to_picoseconds(tf))
+end
+
 """
     schedule_packed!(fel, pe::PackedEvent, t; priority_eps=0, source_zone=0, seq=0) -> UInt64
 
@@ -364,19 +417,13 @@ returning the event ID.
 )::UInt64
     tf = Float64(t)
     actual_ps = t_ps == typemin(Int64) ? to_picoseconds(tf) : t_ps
-    local_id = (fel.next_local_id += UInt64(1))
-    if fel.deterministic_mode && priority_eps == 0 && source_zone == 0 && seq == UInt64(0)
-        p_eps = default_event_priority_eps(pe)
-        orig_z = fel.active_origin_zone != Int32(0) ? fel.active_origin_zone : default_event_zone(pe)
-        z_seq = _next_zone_seq!(fel.zone_seqs, orig_z)
-        ev_id = ((UInt64(orig_z & Int32(0xFFFF))) << 44) | (z_seq & UInt64(0x00000FFFFFFFFFFF))
-        cev = CancellableEvent(ev_id, pe, tf)
-        key = EventKey(actual_ps, p_eps, orig_z, z_seq)
-    else
-        ev_seq = seq == UInt64(0) ? local_id : seq
-        cev = CancellableEvent(local_id, pe, tf)
-        key = EventKey(actual_ps, Int32(priority_eps), Int32(source_zone), ev_seq)
+    if priority_eps == 0 && source_zone == 0 && seq == UInt64(0)
+        return _schedule_packed_fast_ps!(fel, pe, tf, actual_ps)
     end
+    local_id = (fel.next_local_id += UInt64(1))
+    ev_seq = seq == UInt64(0) ? local_id : seq
+    cev = CancellableEvent(local_id, pe, tf)
+    key = EventKey(actual_ps, Int32(priority_eps), Int32(source_zone), ev_seq)
 
     if fel.owned_zones !== nothing
         tz = _fel_target_zone(pe)
@@ -384,7 +431,7 @@ returning the event ID.
             mask = fel.owned_zones_mask
             in_owned = tz <= length(mask) ? (@inbounds mask[tz]) : (tz in fel.owned_zones)
             if !in_owned
-                push!(fel.staged_outbox, HeapNode(key, cev, tf))
+                push!(fel.staged_outbox, HeapNode(key, cev))
                 return cev.id
             end
         end
