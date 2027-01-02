@@ -1,6 +1,6 @@
 using Test
 
-@testset "SimDES Standalone Examples (01..12)" begin
+@testset "SimDES Standalone Examples (01..13)" begin
     exdir = normpath(joinpath(@__DIR__, "..", "examples"))
     headless_scripts = [
         "01_mm1_analytical_audit.jl",
@@ -14,6 +14,7 @@ using Test
         "10_custom_hooks_and_dynamic_routing.jl",
         "11_replications_warmup_and_scenarios.jl",
         "12_conservative_pdes_and_scaling.jl",
+        "13_routing_sequences_and_sinks.jl",
     ]
 
     mktempdir() do outdir

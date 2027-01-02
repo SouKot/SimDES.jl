@@ -161,6 +161,142 @@ function _build_submodel_world(master_world::SimWorld, zone_ids::Vector{Int})::S
         end
     end
 
+    # Copy read-only shift calendars and entity archetype templates
+    if !isempty(master_world.shift_schedules)
+        merge!(sm_world.shift_schedules, master_world.shift_schedules)
+    end
+    if !isempty(master_world.entity_type_templates)
+        merge!(sm_world.entity_type_templates, master_world.entity_type_templates)
+    end
+
+    # Partition / bind zone-local AbstractWorldExtensions so every SubModel has full feature parity
+    if !isempty(master_world.extensions)
+        m_drt = SimCore.get_extension(master_world, DiverterRuntime)
+        if m_drt !== nothing
+            sm_drt = DiverterRuntime()
+            for zid in zone_ids
+                haskey(m_drt.zones, zid) && (sm_drt.zones[zid] = m_drt.zones[zid])
+            end
+            !isempty(sm_drt.zones) && (sm_world.extensions[DiverterRuntime] = sm_drt)
+        end
+
+        m_srt = SimCore.get_extension(master_world, SeparatorRuntime)
+        if m_srt !== nothing
+            sm_srt = SeparatorRuntime()
+            for zid in zone_ids
+                haskey(m_srt.zones, zid) && (sm_srt.zones[zid] = m_srt.zones[zid])
+            end
+            !isempty(sm_srt.zones) && (sm_world.extensions[SeparatorRuntime] = sm_srt)
+        end
+
+        m_crt = SimCore.get_extension(master_world, CombinerRuntime)
+        if m_crt !== nothing
+            sm_crt = CombinerRuntime()
+            for zid in zone_ids
+                haskey(m_crt.zones, zid) && (sm_crt.zones[zid] = m_crt.zones[zid])
+            end
+            !isempty(sm_crt.zones) && (sm_world.extensions[CombinerRuntime] = sm_crt)
+        end
+
+        m_frt = SimCore.get_extension(master_world, FailureRuntime)
+        if m_frt !== nothing
+            sm_frt = FailureRuntime()
+            for zid in zone_ids
+                haskey(m_frt.clocks, zid) && (sm_frt.clocks[zid] = m_frt.clocks[zid])
+                haskey(m_frt.repairing_queue, zid) && (sm_frt.repairing_queue[zid] = m_frt.repairing_queue[zid])
+                haskey(m_frt.deferred_failures, zid) && (sm_frt.deferred_failures[zid] = m_frt.deferred_failures[zid])
+            end
+            sm_world.extensions[FailureRuntime] = sm_frt
+        end
+
+        m_set = SimCore.get_extension(master_world, SetupRuntime)
+        if m_set !== nothing
+            sm_set = SetupRuntime()
+            for ((zid, eid), fam) in m_set.pending_families
+                (zid in zone_set) && (sm_set.pending_families[(zid, eid)] = fam)
+            end
+            !isempty(sm_set.pending_families) && (sm_world.extensions[SetupRuntime] = sm_set)
+        end
+
+        m_sre = SimCore.get_extension(master_world, StorageRackExtension)
+        if m_sre !== nothing
+            sm_sre = StorageRackExtension()
+            for zid in zone_ids
+                haskey(m_sre.racks_by_zone, zid) && (sm_sre.racks_by_zone[zid] = m_sre.racks_by_zone[zid])
+            end
+            !isempty(sm_sre.racks_by_zone) && (sm_world.extensions[StorageRackExtension] = sm_sre)
+        end
+
+        m_ste = SimCore.get_extension(master_world, ServiceTimeRuleExtension)
+        if m_ste !== nothing && !isempty(m_ste.by_zone)
+            has_any_rule = false
+            max_z = 0
+            for zid in zone_ids
+                if zid > 0 && zid <= length(m_ste.by_zone) && m_ste.by_zone[zid] !== nothing
+                    has_any_rule = true
+                    zid > max_z && (max_z = zid)
+                end
+            end
+            if has_any_rule
+                sm_ste = ServiceTimeRuleExtension(
+                    Vector{Union{Nothing, ZoneServiceRules}}(nothing, max_z),
+                    copy(m_ste.str_to_sym),
+                )
+                for zid in zone_ids
+                    if zid > 0 && zid <= length(m_ste.by_zone) && m_ste.by_zone[zid] !== nothing
+                        sm_ste.by_zone[zid] = m_ste.by_zone[zid]
+                    end
+                end
+                sm_world.extensions[ServiceTimeRuleExtension] = sm_ste
+            end
+        end
+
+        m_rse = SimCore.get_extension(master_world, RoutingSequenceExtension)
+        if m_rse !== nothing
+            sm_rse = RoutingSequenceExtension(
+                m_rse.sequences,
+                m_rse.type_to_seq,
+                Dict{UInt64, Tuple{Symbol, Int}}(),
+                copy(m_rse.str_to_sym),
+            )
+            sm_world.extensions[RoutingSequenceExtension] = sm_rse
+        end
+
+        m_ese = SimCore.get_extension(master_world, EntityTypeExitStatsExtension)
+        if m_ese !== nothing
+            sm_ese = EntityTypeExitStatsExtension(
+                Dict{Symbol, OnlineSojournBucket}(),
+                Dict{Int, OnlineSojournBucket}(),
+                copy(m_ese.sink_names),
+                copy(m_ese.str_to_sym),
+            )
+            sm_world.extensions[EntityTypeExitStatsExtension] = sm_ese
+        end
+
+        # Attach island-local PathNetwork / ResourcePool / Transporter runtimes if owned by this SubModel
+        m_pne = SimCore.get_extension(master_world, PathNetworkExtension)
+        m_rpe = SimCore.get_extension(master_world, ResourcePoolExtension)
+        m_tre = SimCore.get_extension(master_world, TransporterExtension)
+        if m_rpe !== nothing
+            touches_rp = any(zid -> haskey(m_rpe.station_requirements, zid), zone_ids)
+            if touches_rp
+                sm_world.extensions[ResourcePoolExtension] = m_rpe
+                m_pne !== nothing && (sm_world.extensions[PathNetworkExtension] = m_pne)
+            end
+        end
+        if m_tre !== nothing
+            touches_tr = any(k -> (k[1] in zone_set) || (k[2] in zone_set), keys(m_tre.wire_transports)) ||
+                         any(zid -> haskey(m_tre.station_docks, zid), zone_ids)
+            if touches_tr
+                sm_world.extensions[TransporterExtension] = m_tre
+                m_pne !== nothing && (sm_world.extensions[PathNetworkExtension] = m_pne)
+                m_rpe !== nothing && (sm_world.extensions[ResourcePoolExtension] = m_rpe)
+            end
+        end
+    end
+
+    m_rse_init = _get_routing_seq_ext(master_world)
+    sm_rse_init = _get_routing_seq_ext(sm_world)
     for (uid, ag) in master_world.des_agents
         if ag.current_zone in zone_set
             sm_world.des_agents[uid] = ag
@@ -175,6 +311,9 @@ function _build_submodel_world(master_world::SimWorld, zone_ids::Vector{Int})::S
             end
             if haskey(master_world.entity_kinematics, uid)
                 sm_world.entity_kinematics[uid] = master_world.entity_kinematics[uid]
+            end
+            if m_rse_init !== nothing && sm_rse_init !== nothing && haskey(m_rse_init.entity_progress, uid)
+                sm_rse_init.entity_progress[uid] = m_rse_init.entity_progress[uid]
             end
         end
     end
@@ -274,6 +413,20 @@ function ConservativePDESEngine(
                 for d in cfg.downstream
                     d in dests || push!(dests, d)
                 end
+                sz_sep = _get_separator_state(world, zid)
+                if sz_sep !== nothing
+                    for d in sz_sep.config.out_targets
+                        (d > 0 && !(d in dests)) && push!(dests, d)
+                    end
+                end
+                dz_div = _get_diverter_state(world, zid)
+                if dz_div !== nothing
+                    for (_, d) in dz_div.config.out_ports
+                        (d > 0 && !(d in dests)) && push!(dests, d)
+                    end
+                    ov = dz_div.config.overflow_zone_id
+                    (ov > 0 && !(ov in dests)) && push!(dests, ov)
+                end
                 for dst_zid in dests
                     dst_sm = get(zone_to_sm, dst_zid, 0)
                     (dst_sm == 0 || dst_sm == src_sm) && continue
@@ -282,6 +435,26 @@ function ConservativePDESEngine(
                         w_delay = max(0.0, configs[dst_zid].lookahead)
                     end
                     add_submodel_dependency!(g, src_sm, dst_sm, w_delay)
+                end
+            end
+            rse_dep = _get_routing_seq_ext(world)
+            if rse_dep !== nothing
+                for steps in values(rse_dep.sequences)
+                    for i in 1:(length(steps) - 1)
+                        u = steps[i].zone_id
+                        v = steps[i + 1].zone_id
+                        (u > 0 && v > 0 && haskey(configs, u)) || continue
+                        ru = configs[u].routing
+                        (ru isa SequenceTableRoute && isempty(ru.candidate_zones)) || continue
+                        src_sm = get(zone_to_sm, u, 0)
+                        dst_sm = get(zone_to_sm, v, 0)
+                        (src_sm == 0 || dst_sm == 0 || src_sm == dst_sm) && continue
+                        w_delay = get_wire_delay(world, u, v)
+                        if w_delay == 0.0 && haskey(configs, v)
+                            w_delay = max(0.0, configs[v].lookahead)
+                        end
+                        add_submodel_dependency!(g, src_sm, dst_sm, w_delay)
+                    end
                 end
             end
         end
@@ -319,10 +492,21 @@ function ConservativePDESEngine(
         if haskey(world.zone_stats, 0) && haskey(submodels[1].local_world.zone_stats, 0)
             _add_simstats!(submodels[1].local_world.zone_stats[0], world.zone_stats[0])
         end
+        m_ese0 = SimCore.get_extension(world, EntityTypeExitStatsExtension)
+        sm_ese0 = SimCore.get_extension(submodels[1].local_world, EntityTypeExitStatsExtension)
+        if m_ese0 !== nothing && sm_ese0 !== nothing
+            for (et, b) in m_ese0.by_entity_type
+                _merge_bucket!(get!(sm_ese0.by_entity_type, et) do; OnlineSojournBucket(); end, b)
+            end
+            for (szid, b) in m_ese0.by_sink_zone
+                _merge_bucket!(get!(sm_ese0.by_sink_zone, szid) do; OnlineSojournBucket(); end, b)
+            end
+        end
     end
 
     # Route any pre-scheduled initial events into their owning SubModel
     if initial_fel !== nothing
+        m_rse_fel = _get_routing_seq_ext(world)
         if initial_fel.deterministic_mode && world.time > 0.0
             for sm in submodels
                 for (zk, zv) in initial_fel.zone_seqs
@@ -352,6 +536,10 @@ function ConservativePDESEngine(
                 end
                 if haskey(world.entity_visuals, uid)
                     sm.local_world.entity_visuals[uid] = copy(world.entity_visuals[uid])
+                end
+                if m_rse_fel !== nothing && haskey(m_rse_fel.entity_progress, uid)
+                    sm_rse_f = _get_routing_seq_ext(sm.local_world)
+                    sm_rse_f !== nothing && (sm_rse_f.entity_progress[uid] = m_rse_fel.entity_progress[uid])
                 end
             end
             if initial_fel.deterministic_mode && world.time > 0.0
@@ -474,6 +662,20 @@ function sync_submodel_worlds_to_master!(engine::ConservativePDESEngine, master_
     empty!(master_world.entity_visuals)
     empty!(master_world.entity_kinematics)
 
+    m_ese = isempty(master_world.extensions) ? nothing : SimCore.get_extension(master_world, EntityTypeExitStatsExtension)
+    if m_ese !== nothing
+        reset_exit_stats!(master_world)
+    end
+    m_rse = isempty(master_world.extensions) ? nothing : SimCore.get_extension(master_world, RoutingSequenceExtension)
+    if m_rse !== nothing
+        empty!(m_rse.entity_progress)
+    end
+    m_frt = isempty(master_world.extensions) ? nothing : SimCore.get_extension(master_world, FailureRuntime)
+    m_set = isempty(master_world.extensions) ? nothing : SimCore.get_extension(master_world, SetupRuntime)
+    if m_set !== nothing
+        empty!(m_set.pending_families)
+    end
+
     for sm in engine.submodels
         lw = sm.local_world
         _add_simstats!(master_world.stats, lw.stats)
@@ -528,6 +730,51 @@ function sync_submodel_worlds_to_master!(engine::ConservativePDESEngine, master_
         if !isempty(lw.entity_kinematics)
             for (uid, k) in lw.entity_kinematics
                 master_world.entity_kinematics[uid] = k
+            end
+        end
+        if !isempty(lw.extensions)
+            if m_ese !== nothing
+                sm_ese = SimCore.get_extension(lw, EntityTypeExitStatsExtension)
+                if sm_ese !== nothing
+                    for (et, b) in sm_ese.by_entity_type
+                        _merge_bucket!(get!(m_ese.by_entity_type, et) do; OnlineSojournBucket(); end, b)
+                    end
+                    for (szid, b) in sm_ese.by_sink_zone
+                        _merge_bucket!(get!(m_ese.by_sink_zone, szid) do; OnlineSojournBucket(); end, b)
+                    end
+                end
+            end
+            if m_rse !== nothing
+                sm_rse = SimCore.get_extension(lw, RoutingSequenceExtension)
+                if sm_rse !== nothing
+                    for (uid, prog) in sm_rse.entity_progress
+                        m_rse.entity_progress[uid] = prog
+                    end
+                end
+            end
+            sm_frt = SimCore.get_extension(lw, FailureRuntime)
+            if sm_frt !== nothing
+                if m_frt === nothing
+                    m_frt = _get_failure_runtime(master_world)
+                end
+                for (zid, clks) in sm_frt.clocks
+                    m_frt.clocks[zid] = clks
+                end
+                for (zid, rq) in sm_frt.repairing_queue
+                    m_frt.repairing_queue[zid] = rq
+                end
+                for (zid, dq) in sm_frt.deferred_failures
+                    m_frt.deferred_failures[zid] = dq
+                end
+            end
+            sm_set = SimCore.get_extension(lw, SetupRuntime)
+            if sm_set !== nothing && !isempty(sm_set.pending_families)
+                if m_set === nothing
+                    m_set = _get_setup_runtime(master_world)
+                end
+                for (k_pf, v_pf) in sm_set.pending_families
+                    m_set.pending_families[k_pf] = v_pf
+                end
             end
         end
         for zid in sm.zone_ids

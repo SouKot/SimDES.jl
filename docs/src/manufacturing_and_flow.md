@@ -142,4 +142,73 @@ println("Pallets returned = ", world.zone_stats[5].total_departures,
         " | Individual boxes shipped = ", world.zone_stats[6].total_departures)
 ```
 
-See standalone scripts `examples/07_bottlenecks_failures_changeovers_shifts.jl` and `examples/08_combiner_diverter_separator_cell.jl`.
+---
+
+## Declarative Routing Sequences, Priority Dispatch & Per-Sink Exit Statistics
+
+For multi-product job shops, heterogeneous parallel machines, and re-entrant manufacturing cells, `SimDES.jl` provides zero-hook, PDES-safe extensions:
+
+- **`RoutingSequenceExtension` & `SequenceTableRoute`**: Attach named multi-step itineraries (`SequenceStepSpec(zone_id, element_id, service_override)`) per entity type. Each visit can optionally override the station's default service distribution — allowing re-entrant loops through the same cell with different cycle times on Visit 1 vs. Visit 2.
+- **`ServiceTimeRuleExtension` (`register_zone_service_rules!`)**: Apply per-entity-type `FailureDistSpec` overrides and a multiplicative machine `speed_factor` (e.g. `0.8` for a 20% faster upgraded machine) without modifying hook code.
+- **`FirstAvailableRoute`**: Scans candidate parallel machines in priority order, picking the first idle machine with an empty queue (falling back to lowest WIP on ties).
+- **Zero-Time `:sink` Zones & `EntityTypeExitStatsExtension`**: Zones with `process_mode = :sink` record per-sink (`register_sink_zone_name!`) and per-entity-type online Welford departure/sojourn statistics (`OnlineSojournBucket`) while preserving incoming transfer delays and merging losslessly across Conservative PDES partitions.
+
+### Live Example: Multi-Product Job Shop With Per-Step Overrides & Sink KPIs
+
+```@example mfg_seq
+using SimCore, SimDES, Random
+
+world, fel = SimWorld(seed = 42), FutureEventList()
+
+# Zones: 1 = Cell A, 2 = Cell B (upgraded 0.8x speed), 3 = Inspection, 4 = Finished Sink
+c1 = ZoneConfig(id = 1, num_servers = 1, capacity = 100, service_dist = deterministic_service(4.0),
+                routing = SequenceTableRoute(4, [2, 3, 4]))
+c2 = ZoneConfig(id = 2, num_servers = 1, capacity = 100, service_dist = deterministic_service(5.0),
+                routing = SequenceTableRoute(4, [1, 3, 4]))
+c3 = ZoneConfig(id = 3, num_servers = 1, capacity = 100, service_dist = deterministic_service(2.0),
+                routing = SequenceTableRoute(4, [4]))
+c4 = ZoneConfig(id = 4, num_servers = 1, capacity = typemax(Int), service_dist = deterministic_service(0.0),
+                process_mode = :sink, routing = ExitSystem())
+configs = Dict(1 => c1, 2 => c2, 3 => c3, 4 => c4)
+build_world!(world, c1, c2, c3, c4)
+world.stats.warmup_complete = true
+for z in 1:4; world.zone_stats[z].warmup_complete = true; end
+
+# Upgraded Cell B runs 20% faster and uses part-specific times
+register_zone_service_rules!(world, 2; speed_factor = 0.8,
+    by_type = Dict(:part_a => FailureDistSpec(:constant, 4.0), :part_b => FailureDistSpec(:constant, 6.0)))
+
+# Part A visits Cell A -> Cell B -> Inspection -> Sink
+# Part B visits Cell B -> Cell A -> Cell B (re-entrant with 3.0s override) -> Sink
+register_routing_sequence!(world, :part_a, [
+    SequenceStepSpec(1, "cell_a", nothing),
+    SequenceStepSpec(2, "cell_b", nothing),
+    SequenceStepSpec(3, "inspect", nothing),
+    SequenceStepSpec(4, "sink_out", nothing),
+])
+register_routing_sequence!(world, :part_b, [
+    SequenceStepSpec(2, "cell_b", nothing),
+    SequenceStepSpec(1, "cell_a", nothing),
+    SequenceStepSpec(2, "cell_b", FailureDistSpec(:constant, 3.0)),
+    SequenceStepSpec(4, "sink_out", nothing),
+])
+register_sink_zone_name!(world, 4, "sink_out")
+
+for k in 1:40
+    ta = 6.0 * (k - 1)
+    eid = new_entity_id!(world)
+    pt = isodd(k) ? :part_a : :part_b
+    set_entity_attribute!(world, eid, "entity_type", String(pt))
+    set_entity_sequence!(world, eid, pt; step = 1)
+    first_z = pt === :part_a ? 1 : 2
+    schedule!(fel, EntityArrival(eid, first_z, ta), ta)
+end
+
+sim_loop!(world, fel, configs, SimClock(Inf), MersenneTwister(42); t_end = 600.0)
+ext = ensure_exit_stats_extension!(world)
+for (pt, b) in sort!(collect(ext.by_entity_type); by = first)
+    println("Type ", pt, ": exits = ", b.count, ", mean sojourn = ", round(b.sojourn_sum / max(1, b.count); digits = 2), " s")
+end
+```
+
+See standalone scripts `examples/07_bottlenecks_failures_changeovers_shifts.jl`, `examples/08_combiner_diverter_separator_cell.jl`, and `examples/13_routing_sequences_and_sinks.jl`.

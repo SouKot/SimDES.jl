@@ -93,6 +93,18 @@ function dispatch! end
     return false
 end
 
+@inline function _remove_in_service_with_end!(zone::ZoneState, entity_id::UInt64)::Tuple{Bool, Float64}
+    in_svc = zone.in_service
+    @inbounds for i in eachindex(in_svc)
+        if in_svc[i][1] == entity_id
+            end_t = in_svc[i][2]
+            deleteat!(in_svc, i)
+            return (true, end_t)
+        end
+    end
+    return (false, NaN)
+end
+
 @inline _mark_departure_optional!(::Nothing, ::UInt64) = nothing
 @inline function _mark_departure_optional!(sync_bufs::HybridSyncBuffers, entity_id::UInt64)
     id = Int(entity_id)
@@ -449,6 +461,56 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
     return _dispatch_arrival_slow!(world, fel, configs, rng, zone, cfg, e, t, pipeline, sync_bufs)
 end
 
+@noinline function _dispatch_sink_arrival!(
+    world::SimWorld, fel::FutureEventList,
+    configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
+    zone::ZoneState, cfg::ZoneConfig,
+    e::EntityArrival, t::Float64,
+    sync_bufs::Union{Nothing,HybridSyncBuffers},
+)
+    is_first_entry = record_first_entry_time!(world.entry_times, e.entity_id, t)
+    _record_zone_arrival!(world, e.zone_id)
+    if is_first_entry
+        sys_zs = get_system_zone_stats_fast(world)
+        sys_zs !== nothing && record_arrival!(sys_zs)
+    end
+    ag_sink = get_des_agent(world, e.entity_id)
+    entry_t = get(world.entry_times, e.entity_id, t)
+    total_soj = max(0.0, t - entry_t)
+    _record_zone_departure!(world, e.zone_id, 0.0, total_soj)
+    _record_entity_exit_buckets!(world, e.entity_id, e.zone_id, total_soj, 0.0)
+    prio_s = ag_sink !== nothing ? ag_sink.priority : e.priority
+    arr_hop_t = ag_sink !== nothing ? ag_sink.arrival_time : t
+    sys_zs = get_system_zone_stats_fast(world)
+    if sys_zs !== nothing
+        pstats = if prio_s == 0
+            p0 = world.prio0_zone_stats
+            if p0 === nothing
+                p0 = get!(world.zone_stats, -100) do
+                    s = SimStats()
+                    s.warmup_complete = sys_zs.warmup_complete
+                    s
+                end
+                world.prio0_zone_stats = p0
+            end
+            p0
+        else
+            prio_key = -100 - prio_s
+            get!(world.zone_stats, prio_key) do
+                s = SimStats()
+                s.warmup_complete = sys_zs.warmup_complete
+                s
+            end
+        end
+        pstats.warmup_complete = sys_zs.warmup_complete
+        record_departure!(pstats, 0.0, max(0.0, t - arr_hop_t))
+    end
+    _record_system_exit!(world, e.entity_id, t, t, 0.0; skip_entity_buckets=true)
+    _mark_departure_optional!(sync_bufs, e.entity_id)
+    e.is_external && _schedule_next_arrival!(world, fel, zone, configs, rng, e.zone_id, cfg, t)
+    return nothing
+end
+
 @noinline function _dispatch_arrival_slow!(
     world::SimWorld, fel::FutureEventList,
     configs::Dict{Int,ZoneConfig}, rng::AbstractRNG,
@@ -464,6 +526,11 @@ end
 
     # ── Time-average stats for interval since last event
     _update_time_averages!(world, zone, e.zone_id, t; pipeline=pipeline)
+
+    # ── Real :sink zone (zero-time exit preserving wire latency, transporters & multi-sink identity)
+    if zone.process_mode === :sink
+        return _dispatch_sink_arrival!(world, fel, configs, rng, zone, cfg, e, t, sync_bufs)
+    end
 
     # ── Conveyor inlet: products are never placed on top of one another and never dropped;
     #    an arrival that cannot enter waits with its feeder, and a source stays stalled meanwhile.
@@ -497,6 +564,7 @@ end
     sr_rack = _get_storage_rack_state(world, e.zone_id)
     if sr_rack !== nothing
         _storage_rack_handle_arrival!(world, fel, configs, rng, zone, cfg, e, t, sr_rack)
+        e.is_external && _schedule_next_arrival!(world, fel, zone, configs, rng, e.zone_id, cfg, t)
         return
     end
 
@@ -678,6 +746,10 @@ end
         _dest_wait(world, configs, zone.fixed_route_to, t; from_zone_id=e.station_id)
     elseif zone.routing_kind == 0x03 && isempty(world.entity_route_overrides)
         Inf
+    elseif cfg.routing isa SequenceTableRoute && isempty(world.entity_route_overrides)
+        nxt_step = peek_next_sequence_step(world, e.entity_id)
+        nxt_dest = nxt_step !== nothing ? nxt_step.zone_id : cfg.routing.fallback_dest
+        nxt_dest > 0 ? _dest_wait(world, configs, nxt_dest, t; from_zone_id=e.station_id) : 0.0
     else
         lossless ? _outlet_wait(world, configs, e.station_id, cfg, t) : 0.0
     end
@@ -690,8 +762,9 @@ end
         return
     end
 
+    svc_end_t = NaN
     if !isempty(zone.in_service)
-        _remove_in_service!(zone, e.entity_id)
+        _, svc_end_t = _remove_in_service_with_end!(zone, e.entity_id)
     end
     if !isempty(world.extensions)
         release_station_phase_resources!(world, fel, configs, rng, e.station_id, e.entity_id, PHASE_PROCESS, t)
@@ -718,7 +791,11 @@ end
         !isempty(world.entity_kinematics) && delete!(world.entity_kinematics, e.entity_id)
 
         wait_time = (agent.service_start_time == Inf) ? 0.0 :
-                    agent.service_start_time - agent.arrival_time
+                    max(0.0, agent.service_start_time - agent.arrival_time)
+        if !isnan(svc_end_t) && t > svc_end_t &&
+           (zone.process_mode === :queue_buffer || (dz_div !== nothing && dz_div.config.switch_time_sec <= 0.0))
+            wait_time += (t - svc_end_t)
+        end
         zone_sojourn = t - agent.arrival_time
 
         # ── Check fork-join: is this entity a sub-task completing?
@@ -732,7 +809,7 @@ end
             _record_zone_departure!(world, e.station_id, wait_time, zone_sojourn)
             !isempty(cfg.output_entity_type) && _apply_entity_type_template!(world, e.entity_id, cfg.output_entity_type)
             route_outcome = if dz_div !== nothing
-                _diverter_record_exit!(dz_div, e.entity_id, div_choice, div_overflow)
+                _diverter_record_exit!(dz_div, e.entity_id, div_choice, div_overflow, t)
                 if div_choice === nothing || div_choice <= 0
                     _record_system_exit!(world, e.entity_id, agent.arrival_time, t, wait_time)
                     :exit
@@ -791,7 +868,7 @@ end
     _apply_deferred_failures_after_cycle!(world, fel, e.station_id, zone, cfg, t)
     if zone.off_shift_pending && isempty(zone.in_service) && isempty(zone.in_setup)
         zone.off_shift_pending = false
-        zone.num_servers = 0
+        zone.off_shift && (zone.num_servers = 0)
         _failure_clock_on_shift_pause!(world, fel, e.station_id, zone, cfg, t)
     end
 
@@ -829,8 +906,7 @@ end
     if cmode === :accumulating
         _recompute_accumulating_conveyor!(world, fel, configs, e.station_id, cfg, t)
     end
-    if world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics) ||
-       !isempty(world.extensions)
+    if _needs_upstream_release(world)
         _release_upstream!(world, fel, configs, e.station_id, t, rng)
     end
     is_conveyor && _wake_feeder!(world, fel, e.station_id, zone, cfg, t)
@@ -1005,7 +1081,7 @@ function dispatch!(world::SimWorld, fel::FutureEventList,
             end
         end
         _wake_zone_capacity!(world, fel, configs, e.zone_id, zone, cfg, rng, t)
-        (world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics) || !isempty(world.extensions)) &&
+        _needs_upstream_release(world) &&
             _release_upstream!(world, fel, configs, e.zone_id, t, rng)
         return nothing
     end
@@ -1526,8 +1602,10 @@ end
         return dest_id in r.candidates
     elseif r isa DynamicPolicyRoute
         return dest_id in r.candidates
-    elseif r isa LowestUtilizationRoute || r isa MostFreeCapacityRoute || r isa SequencePatternRoute
+    elseif r isa LowestUtilizationRoute || r isa MostFreeCapacityRoute || r isa SequencePatternRoute || r isa FirstAvailableRoute
         return dest_id in r.candidates
+    elseif r isa SequenceTableRoute
+        return r.fallback_dest == dest_id || (dest_id in r.candidate_zones)
     elseif r isa AttributeRuleRoute
         r.default_zone == dest_id && return true
         for rule in r.rules
@@ -1610,15 +1688,15 @@ end
 
         # Mutually-exclusive 8-state slot decomposition over nominal server capacity (V2.2a)
         nom = max(1, zone.nominal_servers)
-        scheduled_cap = if zone.off_shift && !zone.off_shift_pending
+        base_sched = if zone.off_shift
             0
-        elseif zone.off_shift_pending
-            clamp(zone.busy_servers, 0, nom)
         else
             clamp(round(Int, nom * zone.shift_capacity_scale), 0, nom)
         end
+        busy_clamped = clamp(zone.busy_servers, 0, nom)
+        scheduled_cap = max(base_sched, busy_clamped)
         off_slots = max(0, nom - scheduled_cap)
-        up_cap = min(scheduled_cap, zone.num_servers)
+        up_cap = max(min(base_sched, zone.num_servers), busy_clamped)
         fail_slots = max(0, scheduled_cap - up_cap)
 
         paused_slots = 0
@@ -1731,12 +1809,34 @@ end
 
 Record true end-to-end system sojourn W = t_exit - t_entry into `world.zone_stats[0]` if present.
 """
-@inline function _record_system_exit!(world::SimWorld, entity_id::UInt64, fallback_entry_t::Float64, t::Float64, final_wait::Float64=0.0)
+@noinline function _record_system_exit_ext!(
+    world::SimWorld,
+    entity_id::UInt64,
+    total_sojourn::Float64,
+    final_wait::Float64,
+    skip_entity_buckets::Bool,
+)
+    !skip_entity_buckets && _record_entity_exit_buckets!(world, entity_id, 0, total_sojourn, final_wait)
+    _cleanup_entity_sequence!(world, entity_id)
+    return nothing
+end
+
+@inline function _record_system_exit!(
+    world::SimWorld,
+    entity_id::UInt64,
+    fallback_entry_t::Float64,
+    t::Float64,
+    final_wait::Float64 = 0.0;
+    skip_entity_buckets::Bool = false,
+)
     entry_t = pop!(world.entry_times, entity_id, fallback_entry_t)
     total_sojourn = max(0.0, t - entry_t)
     sys_zs = get_system_zone_stats_fast(world)
     if sys_zs !== nothing
         record_departure!(sys_zs, final_wait, total_sojourn)
+    end
+    if !isempty(world.extensions)
+        _record_system_exit_ext!(world, entity_id, total_sojourn, final_wait, skip_entity_buckets)
     end
     if !isempty(world.containment_children)
         ch_p = SimCore.EntityHandle(Int32(entity_id), UInt8(2))
@@ -1818,6 +1918,10 @@ function _resolve_routing_target(
         return _select_lowest_util_dest(world, routing.candidates, _ -> true)
     elseif routing isa MostFreeCapacityRoute
         return _select_most_free_dest(world, routing.candidates, _ -> true)
+    elseif routing isa FirstAvailableRoute
+        return _select_first_available_dest(world, routing.candidates, _ -> true)
+    elseif routing isa SequenceTableRoute
+        return advance_entity_sequence!(world, entity_id; fallback_dest=routing.fallback_dest, mutate=true)
     elseif routing isa SequencePatternRoute
         return _sample_sequence_pattern_dest(routing; advance=true)
     elseif routing isa AttributeRuleRoute
@@ -1932,6 +2036,24 @@ end
         return :routed
     elseif routing isa MostFreeCapacityRoute
         dest = _select_most_free_dest(world, routing.candidates, _ -> true)
+        if dest <= 0
+            _record_system_exit!(world, entity_id, agent.arrival_time, t, wait_time)
+            return :exit
+        end
+        _record_routed_wait!(world, wait_time)
+        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id, src_zone; configs=configs, rng=rng)
+        return :routed
+    elseif routing isa FirstAvailableRoute
+        dest = _select_first_available_dest(world, routing.candidates, _ -> true)
+        if dest <= 0
+            _record_system_exit!(world, entity_id, agent.arrival_time, t, wait_time)
+            return :exit
+        end
+        _record_routed_wait!(world, wait_time)
+        _schedule_routed_arrival!(world, fel, entity_id, dest, agent.priority, t, cfg.id, src_zone; configs=configs, rng=rng)
+        return :routed
+    elseif routing isa SequenceTableRoute
+        dest = advance_entity_sequence!(world, entity_id; fallback_dest=routing.fallback_dest, mutate=true)
         if dest <= 0
             _record_system_exit!(world, entity_id, agent.arrival_time, t, wait_time)
             return :exit
@@ -2808,7 +2930,41 @@ function _wake_zone_capacity!(
     return nothing
 end
 
-@inline function _compute_service_duration!(
+@noinline function _sample_ext_service_duration(
+    world::SimWorld,
+    zone::ZoneState,
+    zrng::AbstractRNG,
+    zone_id::Int,
+    entity_id::UInt64,
+    cfg::ZoneConfig,
+    is_passthrough::Bool,
+)::Float64
+    sampled = NaN
+    ste = _get_service_rule_ext(world)
+    rules = (ste !== nothing && zone_id > 0 && zone_id <= length(ste.by_zone)) ? (@inbounds ste.by_zone[zone_id]) : nothing
+    if !is_passthrough && !zone.is_conveyor
+        step_ov = _current_step_service_override(world, entity_id)
+        if step_ov !== nothing
+            sampled = sample_dist(step_ov, zrng)
+        end
+    end
+    if isnan(sampled) && rules !== nothing && !isempty(rules.by_type)
+        et_sym = _entity_type_symbol(world, entity_id, ste.str_to_sym)
+        if et_sym !== Symbol("")
+            spec = get(rules.by_type, et_sym, nothing)
+            spec !== nothing && (sampled = sample_dist(spec, zrng))
+        end
+    end
+    if isnan(sampled)
+        sampled = _sample_zone_service(zone, cfg, zrng)
+    end
+    if rules !== nothing && rules.speed_factor != 1.0
+        sampled *= rules.speed_factor
+    end
+    return sampled
+end
+
+function _compute_service_duration!(
     world::SimWorld,
     zone::ZoneState,
     rng::AbstractRNG,
@@ -2816,17 +2972,23 @@ end
     entity_id::UInt64,
     cfg::ZoneConfig
 )::Float64
+    is_passthrough = (zone.process_mode === :queue_buffer || _is_diverter_zone(world, zone_id))
     base_st = if !isempty(world.zone_service_override) && haskey(world.zone_service_override, (zone_id, entity_id))
         pop!(world.zone_service_override, (zone_id, entity_id))
     else
-        _sample_zone_service(zone, cfg, get_zone_rng(world, zone_id, rng))
+        zrng = get_zone_rng(world, zone_id, rng)
+        if isempty(world.extensions)
+            _sample_zone_service(zone, cfg, zrng)
+        else
+            _sample_ext_service_duration(world, zone, zrng, zone_id, entity_id, cfg, is_passthrough)
+        end
     end
     extra_setup = if cfg.setup_policy === nothing && !isempty(world.zone_setup_time) && haskey(world.zone_setup_time, (zone_id, entity_id))
         pop!(world.zone_setup_time, (zone_id, entity_id))
     else
         0.0
     end
-    if base_st <= 0.0 && extra_setup == 0.0 && _is_diverter_zone(world, zone_id)
+    if base_st <= 0.0 && extra_setup == 0.0 && is_passthrough
         return 0.0
     end
     return max(0.0001, base_st + extra_setup)
@@ -2946,8 +3108,10 @@ function _routing_dests(@nospecialize(r::RoutingPolicy))
         return (r.candidates, false)
     elseif r isa DynamicPolicyRoute
         return (r.candidates, false)
-    elseif r isa LowestUtilizationRoute || r isa MostFreeCapacityRoute || r isa SequencePatternRoute
+    elseif r isa LowestUtilizationRoute || r isa MostFreeCapacityRoute || r isa SequencePatternRoute || r isa FirstAvailableRoute
         return (r.candidates, false)
+    elseif r isa SequenceTableRoute
+        return (r.candidate_zones, r.fallback_dest <= 0)
     elseif r isa AttributeRuleRoute
         dests = Int[]
         can_exit = r.default_zone <= 0
@@ -2994,6 +3158,10 @@ end
         end
         return 0.0
     end
+    return _dest_wait_ext(world, configs, dest_id, t, from_zone_id, 0)
+end
+
+@noinline function _dest_wait_ext(world::SimWorld, configs::Dict{Int, ZoneConfig}, dest_id::Int, t::Float64, from_zone_id::Int, depth::Int)::Float64
     cz = _get_combiner_state(world, dest_id)
     if cz !== nothing
         return _combiner_port_wait(world, dest_id, cz, from_zone_id)
@@ -3006,6 +3174,7 @@ end
         return 0.0
     end
     dz === nothing && return 0.0
+    dz.process_mode === :sink && return 0.0
     dcfg = _get_zone_cfg(world, dz, configs, dest_id)
     cap = min(dz.capacity, dcfg.capacity)
     pending_count = length(dz.pending_arrivals)
@@ -3015,6 +3184,41 @@ end
     if dz.is_conveyor
         pending_count > 0 && return Inf
         return _inlet_clear_delay(world, dest_id, dz, dcfg, t)
+    end
+    # Zero-delay empty diverter: do not pull an entity out of an upstream queue while ALL
+    # downstream targets are blocked (prevents premature queue drain and preserves exact L_q / W_q).
+    if depth < 4 && dz.queue_length == 0 && dz.busy_servers == 0 && pending_count == 0
+        dz_div = _get_diverter_state(world, dest_id)
+        if dz_div !== nothing && dz_div.config.switch_time_sec <= 0.0 && dcfg.arrival isa NoArrival
+            div_dests, can_exit = _routing_dests(dcfg.routing)
+            if !can_exit
+                min_w = Inf
+                checked_any = false
+                for d2 in div_dests
+                    d2 <= 0 && (return 0.0)
+                    checked_any = true
+                    w2 = _dest_wait_ext(world, configs, d2, t, dest_id, depth + 1)
+                    w2 == 0.0 && return 0.0
+                    w2 < min_w && (min_w = w2)
+                end
+                if !checked_any
+                    for (_, p_zid) in dz_div.config.out_ports
+                        p_zid <= 0 && (return 0.0)
+                        checked_any = true
+                        w2 = _dest_wait_ext(world, configs, p_zid, t, dest_id, depth + 1)
+                        w2 == 0.0 && return 0.0
+                        w2 < min_w && (min_w = w2)
+                    end
+                end
+                if dz_div.config.blocked_behavior === :overflow_port && dz_div.config.overflow_zone_id > 0
+                    checked_any = true
+                    w_ov = _dest_wait_ext(world, configs, dz_div.config.overflow_zone_id, t, dest_id, depth + 1)
+                    w_ov == 0.0 && return 0.0
+                    w_ov < min_w && (min_w = w_ov)
+                end
+                checked_any && return min_w
+            end
+        end
     end
     return 0.0
 end
@@ -3075,6 +3279,15 @@ function _outlet_wait(world::SimWorld, configs::Dict{Int, ZoneConfig}, station_i
     ow === nothing || return ow
     cfg.routing isa BlockAtOutlet && return Inf
     cfg.routing isa FixedRoute && return _dest_wait(world, configs, cfg.routing.to, t; from_zone_id=station_id)
+    if cfg.routing isa SequenceTableRoute
+        z_cur = get_zone_or_nothing(world, station_id)
+        if z_cur !== nothing && !isempty(z_cur.parked)
+            uid = z_cur.parked[1]
+            nxt_step = peek_next_sequence_step(world, uid)
+            nxt_dest = nxt_step !== nothing ? nxt_step.zone_id : cfg.routing.fallback_dest
+            return nxt_dest > 0 ? _dest_wait(world, configs, nxt_dest, t; from_zone_id=station_id) : 0.0
+        end
+    end
     dests, can_exit = _routing_dests(cfg.routing)
     can_exit && return 0.0
     isempty(dests) && return Inf
@@ -3092,7 +3305,7 @@ function _open_routing(world::SimWorld, configs::Dict{Int, ZoneConfig}, rng::Abs
                        cfg::ZoneConfig, t::Float64)::RoutingPolicy
     r = cfg.routing
     is_open(d) = _dest_wait(world, configs, d, t; from_zone_id=cfg.id) == 0.0
-    (r isa FixedRoute || r isa ExitSystem || r isa BlockAtOutlet) && return r
+    (r isa FixedRoute || r isa ExitSystem || r isa BlockAtOutlet || r isa SequenceTableRoute) && return r
     dests, _ = _routing_dests(r)
     all(is_open, dests) && return r   # nothing blocked: keep the routing's own sampling
     if r isa ProbRoute
@@ -3136,6 +3349,9 @@ function _open_routing(world::SimWorld, configs::Dict{Int, ZoneConfig}, rng::Abs
     elseif r isa MostFreeCapacityRoute
         open = filter(is_open, r.candidates)
         isempty(open) || return MostFreeCapacityRoute(open)
+    elseif r isa FirstAvailableRoute
+        open = filter(is_open, r.candidates)
+        isempty(open) || return FirstAvailableRoute(open)
     end
     return r
 end
@@ -3412,29 +3628,56 @@ function _recompute_accumulating_conveyor!(
     return nothing
 end
 
+@inline function _needs_upstream_release(world::SimWorld)::Bool
+    (world.has_conveyor_zones || world.total_parked_count > 0 || !isempty(world.entity_kinematics)) && return true
+    isempty(world.extensions) && return false
+    return haskey(world.extensions, StorageRackExtension) || haskey(world.extensions, TransporterExtension)
+end
+
 function _release_upstream!(
     world::SimWorld,
     fel::FutureEventList,
     configs::Dict{Int, ZoneConfig},
     freed_zone_id::Int,
     t::Float64,
-    rng::AbstractRNG = default_rng(),
+    rng::AbstractRNG = default_rng();
+    depth::Int = 0,
 )
-    _wake_dropoff_transporters!(world, fel, configs, rng, freed_zone_id, t)
-    for (uzid, ucfg) in configs
-        uzid == freed_zone_id && continue
-        uzone = get_zone_or_nothing(world, uzid)
-        sr_up = _get_storage_rack_state(world, uzid)
-        if sr_up !== nothing && uzone !== nothing && sr_up.occupied_count > 0
-            (_zone_routes_to(world, uzid, ucfg.routing, freed_zone_id) || _held_override_to(world, uzid, freed_zone_id)) &&
-                _storage_rack_try_dispatch!(world, fel, configs, rng, uzid, uzone, ucfg, sr_up, t)
-            continue
+    depth == 0 && _wake_dropoff_transporters!(world, fel, configs, rng, freed_zone_id, t)
+    sr_ext = isempty(world.extensions) ? nothing : SimCore.get_extension(world, StorageRackExtension)
+    has_racks = sr_ext !== nothing && !isempty(sr_ext.racks_by_zone)
+    if !world.has_conveyor_zones && world.total_parked_count == 0 && isempty(world.entity_kinematics) && !has_racks
+        return nothing
+    end
+    dz_ext = (depth < 4 && !isempty(world.extensions)) ? SimCore.get_extension(world, DiverterRuntime) : nothing
+    has_divs = dz_ext !== nothing && !isempty(dz_ext.zones)
+
+    for (uzid, uzone) in world.zone_states
+        (uzid == freed_zone_id || uzid <= 0) && continue
+        haskey(configs, uzid) || continue
+        ucfg = _get_zone_cfg(world, uzone, configs, uzid)
+        if has_racks
+            sr_up = get(sr_ext.racks_by_zone, uzid, nothing)
+            if sr_up !== nothing
+                if sr_up.occupied_count > 0 &&
+                   (_zone_routes_to(world, uzid, ucfg.routing, freed_zone_id) || _held_override_to(world, uzid, freed_zone_id))
+                    _storage_rack_try_dispatch!(world, fel, configs, rng, uzid, uzone, ucfg, sr_up, t)
+                end
+                continue
+            end
         end
-        has_parked_u = uzone !== nothing ? !isempty(uzone.parked) : _has_parked(world, uzid)
-        is_conv_u = uzone !== nothing ? uzone.is_conveyor : _is_conveyor_zone(world, uzid, ucfg)
-        (is_conv_u || has_parked_u) || continue
-        (_zone_routes_to(world, uzid, ucfg.routing, freed_zone_id) || _held_override_to(world, uzid, freed_zone_id)) || continue
-        _release_outlet!(world, fel, configs, uzid, ucfg, t)
+        has_parked_u = !isempty(uzone.parked)
+        is_conv_u = uzone.is_conveyor
+        dz_u = has_divs ? get(dz_ext.zones, uzid, nothing) : nothing
+        is_zero_div = dz_u !== nothing && dz_u.config.switch_time_sec <= 0.0
+        (has_parked_u || is_conv_u || is_zero_div) || continue
+        routes_here = _zone_routes_to(world, uzid, ucfg.routing, freed_zone_id) || _held_override_to(world, uzid, freed_zone_id)
+        routes_here || continue
+        if is_conv_u || has_parked_u
+            _release_outlet!(world, fel, configs, uzid, ucfg, t, rng)
+        elseif is_zero_div
+            _release_upstream!(world, fel, configs, uzid, t, rng; depth=depth + 1)
+        end
     end
     return nothing
 end

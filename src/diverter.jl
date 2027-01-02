@@ -45,13 +45,15 @@ end
 Mutable per-zone telemetry & committed-branch state for a `diverter` zone.
 """
 mutable struct DiverterZoneState
-    config         :: DiverterConfig
-    counts_by_port :: Dict{String, Int}
-    zone_to_port   :: Dict{Int, String}
-    committed_dest :: Dict{UInt64, Int}     # ensures :block_upstream never re-rolls stochastic splits
-    on_route_fn    :: Any
-    overflow_count :: Int
-    total_routed   :: Int
+    config          :: DiverterConfig
+    counts_by_port  :: Dict{String, Int}
+    zone_to_port    :: Dict{Int, String}
+    committed_dest  :: Dict{UInt64, Int}     # ensures :block_upstream never re-rolls stochastic splits
+    on_route_fn     :: Any
+    overflow_count  :: Int
+    total_routed    :: Int
+    last_port       :: String
+    last_route_time :: Float64
 end
 
 function DiverterZoneState(cfg::DiverterConfig)
@@ -61,7 +63,7 @@ function DiverterZoneState(cfg::DiverterConfig)
         counts[pid] = 0
         zid > 0 && (zmap[zid] = pid)
     end
-    return DiverterZoneState(cfg, counts, zmap, Dict{UInt64, Int}(), nothing, 0, 0)
+    return DiverterZoneState(cfg, counts, zmap, Dict{UInt64, Int}(), nothing, 0, 0, "", -1.0)
 end
 
 """
@@ -253,6 +255,24 @@ function _pick_primary_route_dest(
         isempty(r.candidates) && return nothing
         d = _select_most_free_dest(world, r.candidates, _ -> true)
         d > 0 ? d : r.candidates[1]
+    elseif r isa FirstAvailableRoute
+        isempty(r.candidates) && return nothing
+        d = _select_first_available_dest(world, r.candidates, _ -> true)
+        d > 0 ? d : r.candidates[1]
+    elseif r isa SequenceTableRoute
+        if r.fallback_dest > 0 && !isempty(dz.config.out_ports)
+            next_st = peek_next_sequence_step(world, entity_id)
+            if next_st !== nothing && any(p -> p[2] == next_st.zone_id, dz.config.out_ports)
+                d = advance_entity_sequence!(world, entity_id; fallback_dest=r.fallback_dest, mutate=mutate)
+                d > 0 ? d : nothing
+            else
+                # Loop / transit tap-off pass-through: keep sequence step unchanged until reaching the target station's diverter
+                r.fallback_dest
+            end
+        else
+            d = advance_entity_sequence!(world, entity_id; fallback_dest=r.fallback_dest, mutate=mutate)
+            d > 0 ? d : nothing
+        end
     elseif r isa SequencePatternRoute
         isempty(r.candidates) && return nothing
         _sample_sequence_pattern_dest(r; advance=mutate)
@@ -334,7 +354,7 @@ function _diverter_resolve_outlet(
     end
 end
 
-function _diverter_record_exit!(dz::DiverterZoneState, entity_id::UInt64, dest::Union{Int, Nothing}, was_overflow::Bool)
+function _diverter_record_exit!(dz::DiverterZoneState, entity_id::UInt64, dest::Union{Int, Nothing}, was_overflow::Bool, t::Float64 = 0.0)
     delete!(dz.committed_dest, entity_id)
     dz.total_routed += 1
     was_overflow && (dz.overflow_count += 1)
@@ -342,11 +362,15 @@ function _diverter_record_exit!(dz::DiverterZoneState, entity_id::UInt64, dest::
         pid = get(dz.zone_to_port, dest, "")
         if !isempty(pid)
             dz.counts_by_port[pid] = get(dz.counts_by_port, pid, 0) + 1
+            dz.last_port = pid
+            dz.last_route_time = t
         end
     else
         for (pid, zid) in dz.config.out_ports
             if zid <= 0
                 dz.counts_by_port[pid] = get(dz.counts_by_port, pid, 0) + 1
+                dz.last_port = pid
+                dz.last_route_time = t
                 break
             end
         end

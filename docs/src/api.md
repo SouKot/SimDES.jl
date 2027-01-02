@@ -58,7 +58,33 @@ SequencePatternRoute
 AttributeRuleSpec
 AttributeRuleRoute
 PriorityBandRoute
+FirstAvailableRoute
+SequenceTableRoute
 sample_destination
+```
+
+---
+
+## Declarative Routing Sequences, Per-Type Service Rules & Exit Statistics
+
+```@docs
+ZoneServiceRules
+ServiceTimeRuleExtension
+register_zone_service_rules!
+SequenceStepSpec
+RoutingSequenceExtension
+register_routing_sequence!
+get_entity_sequence
+set_entity_sequence!
+get_entity_sequence_step
+set_entity_sequence_step!
+peek_next_sequence_step
+advance_entity_sequence!
+OnlineSojournBucket
+EntityTypeExitStatsExtension
+ensure_exit_stats_extension!
+register_sink_zone_name!
+reset_exit_stats!
 ```
 
 ---

@@ -32,7 +32,7 @@ function _apply_shift_state_to_zone!(world::SimWorld, fel::FutureEventList, conf
 
     if z.busy_servers > avail
         if sched.interruption_policy === INTERRUPT_FINISH_CURRENT
-            z.off_shift_pending = true
+            z.off_shift_pending = z.off_shift
             z.num_servers = avail
         else
             z.off_shift_pending = false

@@ -1,6 +1,6 @@
 # [Examples Gallery](@id Examples-Gallery)
 
-`SimDES.jl` ships **12 standalone, self-verifying scripts** in [`examples/`](https://github.com/SouKot/SimDES.jl/tree/main/examples) covering queueing theory, physical conveyors, manufacturing operations, warehouse intralogistics, hooks, replications, multi-threaded PDES, and Makie visualizations.
+`SimDES.jl` ships **13 standalone, self-verifying scripts** in [`examples/`](https://github.com/SouKot/SimDES.jl/tree/main/examples) covering queueing theory, physical conveyors, manufacturing operations, warehouse intralogistics, multi-product routing sequences, hooks, replications, multi-threaded PDES, and Makie visualizations.
 
 ## Running Any Example
 
@@ -20,7 +20,7 @@ julia --project=. -e 'using GLMakie; include("examples/06_interactive_conveyor_m
 
 ---
 
-## Complete Catalog (12 Scripts)
+## Complete Catalog (13 Scripts)
 
 ### Level 1 — Queueing Theory & Physical Conveyors
 
@@ -38,6 +38,7 @@ julia --project=. -e 'using GLMakie; include("examples/06_interactive_conveyor_m
 | `07_bottlenecks_failures_changeovers_shifts.jl` | 7-state SEMI E10 bottlenecks, Weibull wear, SKU setups & shift calendars | `GeneralizedFailureModel`, `SetupPolicy`, `ShiftSchedule`, `compute_bottleneck_scores`, `SimTrace` |
 | `08_combiner_diverter_separator_cell.jl` | Palletizing, attribute sorting with overflow & reversible unpacking | `CombinerRuntime`, `DiverterRuntime`, `SeparatorRuntime`, `output_entity_type` |
 | `09_warehouse_racks_paths_agv_operators.jl` | End-to-end warehouse: A* detour, ABC 3D rack, battery AGVs & manual forklifts | `PathNetworkRuntime`, `StorageRackRuntime`, `ResourcePoolRuntime`, `TransporterRuntime`, `WireTransportBinding` |
+| `13_routing_sequences_and_sinks.jl` | Zero-hook multi-product job shop, priority dispatch, `:sink` zones & PDES parity | `RoutingSequenceExtension`, `SequenceTableRoute`, `FirstAvailableRoute`, `ServiceTimeRuleExtension`, `EntityTypeExitStatsExtension` |
 
 ### Level 3 — Custom Logic, Output Analysis, PDES & Visualization
 

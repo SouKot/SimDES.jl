@@ -61,6 +61,8 @@ struct CrossSubModelSyncEvent
     visuals          :: Union{Nothing, Dict{String, Any}}
     route_override   :: Union{Nothing, Int}
     reserved_pending :: Bool
+    seq_id           :: Symbol
+    seq_step         :: Int
 end
 
 @inline function Base.getproperty(ev::CrossSubModelSyncEvent, s::Symbol)
@@ -71,7 +73,7 @@ end
 Base.propertynames(::CrossSubModelSyncEvent) = (
     :key, :packed, :t, :source_sm, :target_sm, :target_zone, :entity_id,
     :has_entry_time, :entry_time, :des_agent, :attributes, :visuals,
-    :route_override, :reserved_pending, :inner,
+    :route_override, :reserved_pending, :seq_id, :seq_step, :inner,
 )
 
 """
@@ -99,6 +101,8 @@ function on_sender_side!(
     vis = nothing
     ro = nothing
     reserved = false
+    seq_id = Symbol("")
+    seq_step = 0
 
     if uid > UInt64(0)
         entry_val = pop!(sender_world.entry_times, uid, NaN)
@@ -121,6 +125,10 @@ function on_sender_side!(
         end
         if !isempty(sender_world.entity_kinematics)
             delete!(sender_world.entity_kinematics, uid)
+        end
+        rse = _get_routing_seq_ext(sender_world)
+        if rse !== nothing && haskey(rse.entity_progress, uid)
+            seq_id, seq_step = pop!(rse.entity_progress, uid)
         end
     end
 
@@ -153,6 +161,8 @@ function on_sender_side!(
         vis,
         ro,
         reserved,
+        seq_id,
+        seq_step,
     )
 end
 
@@ -195,6 +205,12 @@ function on_target_side!(
         end
         if sync_ev.route_override !== nothing
             target_world.entity_route_overrides[uid] = sync_ev.route_override
+        end
+        if sync_ev.seq_id !== Symbol("")
+            rse = _get_routing_seq_ext(target_world)
+            if rse !== nothing
+                rse.entity_progress[uid] = (sync_ev.seq_id, sync_ev.seq_step)
+            end
         end
     end
 

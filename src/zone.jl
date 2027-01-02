@@ -681,6 +681,10 @@ function _apply_entity_type_template!(world::SimWorld, ent_id::UInt64, type_id::
         haskey(tpl, "color") && SimCore.set_entity_visual!(world, ent_id, "color", tpl["color"])
         haskey(tpl, "dimensions") && SimCore.set_entity_visual!(world, ent_id, "dimensions", tpl["dimensions"])
         haskey(tpl, "material_style") && SimCore.set_entity_visual!(world, ent_id, "material_style", string(tpl["material_style"]))
+        if haskey(tpl, "custom_mesh_path")
+            cm = strip(string(tpl["custom_mesh_path"]))
+            SimCore.set_entity_visual!(world, ent_id, "custom_mesh_path", cm)
+        end
     end
     d_attrs = get(tpl, "default_attrs", nothing)
     if d_attrs isa AbstractDict && !isempty(d_attrs)

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.5.0] - 2027-01-02
+
+### Added
+- **Declarative Routing Sequences, Priority Dispatch & Per-Type Service Rules (`bm3_extensions.jl`, `diverter.jl`, `dispatch.jl`):** Added `FirstAvailableRoute`, `SequenceTableRoute` (including loop tap-off pass-through when `fallback_dest > 0`), `ServiceTimeRuleExtension` (`ZoneServiceRules` with `speed_factor` and `by_type` overrides), `RoutingSequenceExtension` (`SequenceStepSpec` with optional per-step service overrides), `EntityTypeExitStatsExtension` (per-sink and per-entity-type online sojourn buckets), and `:lognormal_log` in `sample_dist`.
+- **First-Class Zero-Time `:sink` Zones:** Zones with `process_mode === :sink` now process arrivals at zero service time while preserving incoming wire delays, transporter deliveries, and per-sink / per-entity-type departure & sojourn statistics without double-counting station totals.
+- **Documentation & Standalone Example 13 (`docs/`, `examples/13_routing_sequences_and_sinks.jl`):** Documented all 19 new routing-sequence, per-type service-rule, and exit-statistics APIs with strict Documenter export coverage and added a self-verifying multi-product job-shop & Conservative PDES parity example.
+
+### Fixed
+- **Unfused Queue Parked-Wait & Zero-Delay Diverter Backpressure:** Tracked parked wait time (`t - svc_end_t`) on `:queue_buffer` and zero-delay diverter zones and propagated backpressure wakeups through empty zero-delay diverters, eliminating queue-length/wait bias on `Queue -> Diverter -> Server` topologies.
+- **Conservative PDES Extension Sharding, Lock-Free Type Interning & O(1) Upstream Release (`pdes/engine.jl`, `bm3_extensions.jl`, `dispatch.jl`):** Preserved shift schedules, entity-type templates, diverters, separators, combiners, failures, setups, racks, service rules, routing sequence progress (`seq_id`/`seq_step` across SubModels), and exit stats across PDES shards with bit-exact `Serial == PDES-1T == PDES-4T == PDES-8T` parity; added shard-local lock-free `str_to_sym` caches on entity-type extensions; and optimized `_release_upstream!` to skip remote PDES zones and return in O(1) when no conveyors, parked items, or racks exist (`20×` speedup on 64-zone multi-part PDES: `22.8M events/s` on 8 cores).
+- **Direct External Arrivals Into `StorageRack` (`dispatch.jl`):** Fixed `EntityArrival(is_external=true)` arriving directly at a `StorageRack` zone so subsequent external arrivals reschedule continuously.
+- **Partial Shift Scale-Down Under `INTERRUPT_FINISH_CURRENT` (`shifts.jl`, `dispatch.jl`):** Prevented partial capacity reductions (e.g. `2 -> 1` active servers) from setting `num_servers = 0` when in-flight jobs finish, and fixed `scheduled_cap`/`up_cap` residency accounting during finish-current drain.
+
 ## [v0.4.1] - 2026-12-30
 
 ### Changed

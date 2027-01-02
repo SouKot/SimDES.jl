@@ -36,6 +36,10 @@ across `:constant`, `:exponential`, `:weibull`, `:lognormal`, `:gamma`, `:triang
         sigma2 = log(1.0 + (std_v * std_v) / (mean_v * mean_v))
         mu_ln  = log(mean_v) - 0.5 * sigma2
         return max(1e-9, exp(mu_ln + sqrt(sigma2) * randn(rng)))
+    elseif k === :lognormal_log
+        mu_ln = d.p1
+        sigma = max(0.0, d.p2)
+        return max(1e-9, d.p3 + exp(mu_ln + sigma * randn(rng)))
     elseif k === :gamma
         shape = max(1e-6, d.p1)
         scale = max(1e-9, d.p2)

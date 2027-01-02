@@ -48,6 +48,7 @@ include("port_intake.jl")
 include("combiner.jl")
 include("separator.jl")
 include("diverter.jl")
+include("bm3_extensions.jl")
 include("path_network.jl")
 include("resources.jl")
 include("storage_rack.jl")
@@ -86,6 +87,13 @@ export DismantleEntry, SeparatorConfig, SeparatorZoneState, SeparatorRuntime
 export register_separator!
 export DiverterConfig, DiverterZoneState, DiverterRuntime
 export register_diverter!
+export FirstAvailableRoute, SequenceTableRoute
+export ZoneServiceRules, ServiceTimeRuleExtension, register_zone_service_rules!
+export SequenceStepSpec, RoutingSequenceExtension, register_routing_sequence!,
+       get_entity_sequence, set_entity_sequence!, get_entity_sequence_step,
+       set_entity_sequence_step!, peek_next_sequence_step, advance_entity_sequence!
+export OnlineSojournBucket, EntityTypeExitStatsExtension,
+       ensure_exit_stats_extension!, register_sink_zone_name!, reset_exit_stats!
 
 # V2.2c: Path networks, shared resources, storage racks & transporters
 export PathNode, PathEdge, ControlAreaState, PathNetworkRuntime
